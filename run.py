@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,9 @@ FILES = json.loads((HERE / "models.json").read_text())
 PROMPT = "A tiny green leaf floating on clear water in sunlight. Silent."
 STAGES = ("encode", "sample", "decode")
 ARTIFACTS = ("conditioning.pt", "latent.pt", "video.mp4")
+CACHE_VERSION = 1
+PREPROCESS_SPEC = "exif_transpose+rgb+fit_lanczos"
+ENCODE_RESERVE_VRAM = "1.5"
 
 
 def parse_size(value):
@@ -51,6 +55,79 @@ def video_check(path, size):
         raise RuntimeError("Unexpected output video format")
 
 
+def comfy_version(app):
+    ver_file = app / "comfyui_version.py"
+    if ver_file.is_file():
+        m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', ver_file.read_text(encoding="utf8", errors="ignore"))
+        if m:
+            return m.group(1)
+    return "unknown"
+
+
+def cache_key(stage, config, comfy_ver):
+    w, h, count = config["size"]
+    if stage == "encode":
+        payload = dict(
+            version=CACHE_VERSION, stage="encode", pipeline=config["pipeline"],
+            comfy=comfy_ver, encode_device=config["encode_device"],
+            text_encoder=config["weights"]["text_encoders"]["sha256"],
+            prompt=config["prompt"], images=config.get("images", []),
+            width=w, height=h, preprocess=PREPROCESS_SPEC,
+        )
+    elif stage == "keyframes":
+        payload = dict(
+            version=CACHE_VERSION, stage="keyframes", pipeline=config["pipeline"],
+            comfy=comfy_ver, vae=config["weights"]["vae"]["sha256"],
+            images=config.get("images", []), width=w, height=h, count=count,
+            preprocess=PREPROCESS_SPEC,
+        )
+    else:
+        return None
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def cache_lookup(cache_dir, stage, key, dest):
+    entry = cache_dir / stage / f"{key}.pt"
+    meta_path = cache_dir / stage / f"{key}.json"
+    if not (entry.is_file() and meta_path.is_file()):
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf8"))
+        if (meta.get("version") != CACHE_VERSION or meta.get("stage") != stage
+                or meta.get("key") != key or not isinstance(meta.get("sha256"), str)):
+            raise ValueError("Invalid cache metadata")
+        actual = digest(entry)
+        if actual != meta["sha256"]:
+            raise ValueError("Cache digest mismatch")
+    except (OSError, ValueError, json.JSONDecodeError):
+        for p in (entry, meta_path):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+    tmp = dest.with_name(dest.name + ".tmp")
+    shutil.copy2(entry, tmp)
+    tmp.replace(dest)
+    return actual
+
+
+def cache_store(cache_dir, stage, key, src, sha256):
+    bucket = cache_dir / stage
+    bucket.mkdir(parents=True, exist_ok=True)
+    entry = bucket / f"{key}.pt"
+    tmp_pt = bucket / f"{key}.pt.tmp"
+    shutil.copy2(src, tmp_pt)
+    tmp_pt.replace(entry)
+    meta = dict(version=CACHE_VERSION, stage=stage, key=key, sha256=sha256,
+                size=entry.stat().st_size)
+    meta_path = bucket / f"{key}.json"
+    tmp_meta = bucket / f"{key}.json.tmp"
+    tmp_meta.write_text(json.dumps(meta, indent=2), encoding="utf8")
+    tmp_meta.replace(meta_path)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--comfy", type=Path, required=True, help="ComfyUI folder containing nodes.py")
@@ -61,6 +138,12 @@ def main():
     p.add_argument("--last-frame", type=Path, help="Ending image, requires --first-frame")
     p.add_argument("--size", type=parse_size, default="320x192x5")
     p.add_argument("--seed", type=int, default=31)
+    p.add_argument("--encode-device", choices=("gpu", "cpu"), default="gpu",
+                   help="Device for Qwen3-VL text/vision encoding (default: gpu)")
+    p.add_argument("--cache-dir", type=Path, default=HERE / ".cache",
+                   help="Cross-task cache directory for conditioning and keyframe features")
+    p.add_argument("--no-cache", action="store_true",
+                   help="Disable cross-task feature cache")
     p.add_argument("--verify", action="store_true", help="Hash every weight before loading")
     p.add_argument("--check", action="store_true", help="Check installation only")
     p.add_argument("--resume", action="store_true", help="Reuse matching completed stages in --out")
@@ -92,7 +175,7 @@ def main():
     if args.check:
         return
     config = dict(prompt=args.prompt, size=list(args.size), seed=args.seed,
-                  weights=FILES, pipeline=1)
+                  weights=FILES, encode_device=args.encode_device, pipeline=1)
     stages = list(zip(STAGES, ARTIFACTS))
     if inputs:
         config["images"] = [digest(path) for path in inputs]
@@ -101,12 +184,14 @@ def main():
     job = out / "job.json"
     if args.resume:
         if not job.exists() or json.loads(job.read_text(encoding="utf8")) != config:
-            p.error("Resume requires the same images, prompt, size, seed and model manifest")
+            p.error("Resume requires the same images, prompt, size, seed, encode device and model manifest")
     elif any(out.iterdir()):
         p.error("Choose an empty output directory or pass --resume")
     else:
         job.write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf8")
     print("Output:", out, flush=True)
+    cache_dir = None if args.no_cache else args.cache_dir.resolve()
+    cver = comfy_version(app)
     rerun = False
     for stage, filename in stages:
         artifact = out / filename
@@ -117,9 +202,22 @@ def main():
                 continue
         rerun = True
         start = time.monotonic()
-        mode = "--lowvram" if stage in ("decode", "keyframes") else "--novram"
+        ckey = cache_key(stage, config, cver) if cache_dir is not None else None
+        if ckey is not None:
+            hit_sha = cache_lookup(cache_dir, stage, ckey, artifact)
+            if hit_sha is not None:
+                stats = dict(seconds=round(time.monotonic() - start, 2), sha256=hit_sha, cached=True)
+                record.write_text(json.dumps(stats, indent=2))
+                print("Cache hit", stage, stats, flush=True)
+                continue
+        if stage == "encode" and args.encode_device == "gpu":
+            mem_args = ["--reserve-vram", ENCODE_RESERVE_VRAM]
+        elif stage in ("decode", "keyframes"):
+            mem_args = ["--lowvram"]
+        else:
+            mem_args = ["--novram"]
         cmd = [sys.executable, "-u", str(HERE / "worker.py"), stage, str(out), str(models),
-               "--disable-dynamic-vram", mode, "--disable-async-offload",
+               "--disable-dynamic-vram", *mem_args, "--disable-async-offload",
                "--disable-pinned-memory", "--preview-method", "none"]
         print("Running", stage, flush=True)
         subprocess.run(cmd, cwd=app, check=True, env=dict(os.environ, PYTHONUTF8="1",
@@ -127,7 +225,10 @@ def main():
                        PYTORCH_CUDA_ALLOC_CONF="backend:cudaMallocAsync"))
         if stage == "decode":
             video_check(artifact, args.size)
-        stats = dict(seconds=round(time.monotonic() - start, 2), sha256=digest(artifact))
+        sha = digest(artifact)
+        if ckey is not None:
+            cache_store(cache_dir, stage, ckey, artifact, sha)
+        stats = dict(seconds=round(time.monotonic() - start, 2), sha256=sha)
         record.write_text(json.dumps(stats, indent=2))
         print(stage, stats, flush=True)
     print(out / "video.mp4")

@@ -85,4 +85,26 @@ The same two AI-generated input PNGs, motion prompt and seed 31 as the paired te
 | Decode + export | 43.04 |
 | Total | 1394.65 |
 
-四个阶段合计约 23 分 15 秒。解码后首帧、末帧与各自原图的 RGB 平均绝对误差分别为 6.90 和 7.84（0–255）。这是双图单次实测，未测试相同分辨率下的单图模式。
+四个阶段合计约 23 分 15 秒。解码后首帧、末帧与各自原图的 RGB 平均绝对误差分别为 6.90 和 7.84（0–255）。
+
+## 768p single first frame and lossless optimization / 768p 单图基线与无损提速实测
+
+Same laptop, same motion prompt, `examples/first.png`, `1344x768x124`, 24 fps, 4 steps (`res_multistep`, `simple`, LoRA 1.0), seed 31. Both runs below used fresh cold starts (no cached features reused).
+
+| Stage | Baseline (`runs/single768`) | Optimized cold (`runs/single768_v2`, `--no-cache`) | Speedup |
+| --- | ---: | ---: | ---: |
+| Text + vision (`encode`) | 350.16 s | 31.76 s | 11.0× |
+| Keyframe VAE (`keyframes`) | 16.87 s | 13.91 s | 1.2× |
+| Sampling (`sample`) | 729.36 s | 461.67 s | 1.58× |
+| Decode + export (`decode`) | 43.41 s | 40.84 s | 1.06× |
+| **Total / 合计** | **1139.80 s (19m 00s)** | **548.18 s (9m 08s)** | **2.08× (-51.9%)** |
+
+Key measurements and lossless verification:
+
+- **Per-step sampling stability**: baseline steps were `130.7 s → 195 s → 196 s → 196 s` due to Windows WDDM cold-mmap H2D page-fault stalls (`~0.24 GB/s` on steps 2–4). Pairing `PrefetchVirtualMemory` (before `cast_to` + 1-block lookahead) with per-block `VirtualUnlock` working-set trimming flattened all four steps to `113.5 s → 112.9 s → 112.8 s → 112.8 s` with **bit-exact identical** `latent.pt` (`exact_equal=True`).
+- **GPU partial-load encoding**: default `--encode-device gpu` (`--reserve-vram 1.5`) kept peak VRAM at `4.92 GB` (single image) and `5.38 GB` (dual image; dual-image 768p encoding dropped from `578.81 s` to `40.10–42.80 s`, `13.5–14.4×` faster, `cos_sim=0.999964` vs CPU encoding). CPU fallback (`--encode-device cpu`) also improved from `350.16 s` to `188.5–193.6 s` by raising PyTorch CPU threads from `3` to `min(8, cpu_count)`.
+- **Why prefix KV cache was not kept on GPU**: although MiniMax H3 places images before text in causal Qwen3-VL, GPU encoding is weight-transfer bound (~40 s for 15.68 GB regardless of sequence length), so suffix-only KV replay (`41.16 s`) offered no speedup over full GPU encoding (`40.10 s`) while costing ~400 MB disk per image pair.
+- **Cross-task feature cache**: verified on `320x192x5` seed sweep (`seed 31 → 32`): `encode` dropped from `31.57 s` to `0.03 s` and `keyframes` from `14.21 s` to `0.02 s` with identical SHA-256. On 768p single-image runs with a cache hit (e.g. changing `--seed`), total time drops to ~`503 s` (~`8m 23s`).
+- **Visual fidelity**: baseline first-frame RGB MAE vs fitted `examples/first.png` is `7.08` (MP4 SHA-256 `928a1f8b79bd199b2d7001109ea3ea3283ace1ce529b5beb2988853f698f36b1`); optimized cold run first-frame MAE is `7.12` (MP4 SHA-256 `f2fe3cab23a37e938017a2551c113770d29507d8f3c89b9987e2cd92cf6932fe`), visually indistinguishable in frame-by-frame inspection.
+
+同机同参数下，768p 单图冷启动总耗时由 **19 分 00 秒（1139.80 s）降至 9 分 08 秒（548.18 s，提速 2.08 倍）**，分辨率、帧数、4 步采样器、种子与编码质量参数保持不变。命中跨任务特征缓存（如仅换种子）时可再省去编码和关键帧阶段，总耗时约 **8 分 23 秒**。

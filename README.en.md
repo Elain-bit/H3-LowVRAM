@@ -6,11 +6,11 @@
 
 ![AI-generated frames of a leaf falling onto still water](examples/frames.jpg)
 
-Powered by MiniMax H3. This independent experiment rendered a silent 1344 × 768 video at 24 fps (124 frames, 5.17 seconds) on an RTX 5070 Laptop GPU, 16 GB RAM and an NVMe SSD. The three stages took **14 min 27 s** in one fresh run, excluding downloads and preflight checks. This is a measured configuration. Other machines with the same capacity may behave differently.
+Powered by MiniMax H3. This independent experiment rendered silent 1344 × 768 videos at 24 fps (124 frames, 5.17 seconds) on an RTX 5070 Laptop GPU, 16 GB RAM and an NVMe SSD. With GPU partial-load encoding and Windows `PrefetchVirtualMemory` + per-block `VirtualUnlock` scheduling, a cold 768p first-frame run dropped from **19 min 00 s** to **9 min 08 s** (~**8 min 23 s** with cross-task feature cache hit), excluding downloads and preflight checks. See [BENCHMARK.md](BENCHMARK.md). This is a measured configuration; other machines with the same capacity may behave differently.
 
 ## How it works
 
-A small supervisor starts three separate Python processes for text input and a fourth VAE encoding process for image inputs. Process exit releases the previous stage's allocations. Read-only memory maps let Windows page model weights in on demand. The CPU prompt encoder writes conditioning.pt. The pruned INT8 FL2VA model with the four-step Turbo LoRA runs in ComfyUI's --novram mode and writes latent.pt. The video VAE runs in --lowvram mode and pipes RGB frames to FFmpeg for H.264 output.
+A small supervisor starts three separate Python processes for text input and a fourth VAE encoding process for image inputs. Process exit releases the previous stage's allocations. Read-only memory maps let Windows page model weights in on demand. By default, `--encode-device gpu` runs Qwen3-VL 32B NVFP4 with GPU partial offloading (`--reserve-vram 1.5`, peak ~4.9–5.4 GB VRAM; pass `--encode-device cpu` to fall back to CPU). The pruned INT8 FL2VA model with the four-step Turbo LoRA runs in ComfyUI's `--novram` mode paired with `PrefetchVirtualMemory` (before CUDA transfer plus 1-block lookahead) and per-block `VirtualUnlock` working-set trimming, writing `latent.pt` bit-identically. The video VAE runs in `--lowvram` mode and pipes RGB frames to FFmpeg for H.264 output.
 
 Text-to-video, first-frame and first/last-frame generation are supported. No GUI, audio, multi-reference conditioning or weights are included. No changes to Windows settings or ComfyUI source files are required. Memory pressure can temporarily slow down the whole machine.
 
@@ -54,7 +54,9 @@ Review the [upstream model license](https://huggingface.co/MiniMaxAI/MiniMax-H3/
 
 Use a fresh directory per job. Dimensions must be multiples of 32 with area up to 1344 × 768. Allowed frame counts are 5, 22, 39, 56, 73, 90, 107 and 124. Output is video.mp4 in the chosen directory. The job.json file includes the prompt.
 
-To recover from an interruption, repeat the same command with --resume. The supervisor checks the job configuration and recorded hashes, then restarts at the first incomplete stage. Sampling restarts from step one if interrupted. Use a new directory after software changes. Only load trusted checkpoints and your own run directories.
+Cross-task feature caching is enabled by default in `.cache/` (configure with `--cache-dir` or disable with `--no-cache`). `conditioning.pt` is keyed by image digests and order, preprocessing, width, height, prompt, text-encoder hash, `--encode-device` and ComfyUI version (excluding seed and frame count). `keyframes.pt` is keyed by image digests and order, preprocessing, width, height, frame count and VAE hash (excluding prompt and seed). Cache writes are atomic and SHA-256 verified on read; corrupted entries are automatically evicted and recomputed. Metadata JSON files do not store raw prompts or image paths, but cached `.pt` tensors contain private features and `.cache/` is gitignored.
+
+To recover from an interruption, repeat the same command with `--resume`. The supervisor checks the job configuration and recorded hashes, then restarts at the first incomplete stage. Sampling restarts from step one if interrupted. Use a new directory after software changes. Only load trusted checkpoints and your own run directories.
 
 ## Image to video
 
@@ -71,7 +73,7 @@ Supply a local PNG, JPEG or WebP still with --first-frame. Optionally add --last
 
 - Windows error 1455 or a process disappearing often means system commit pressure. Close other GPU and memory-intensive programs, check free disk space and Windows Task Manager. The test laptop used a system-managed page file.
 - A PyTorch warning about a non-writable buffer is expected for mapped weights. Never write to these tensors in place. Avoid training, custom patches or weight merging in the worker.
-- For CUDA memory errors, try 512x288x22 before a full render. Smaller sizes change the result.
+- For CUDA memory errors, pass `--encode-device cpu` if encoding runs out of VRAM, or try `512x288x22` before a full render (smaller sizes change the result).
 - Missing _TYPES or native H3 nodes may indicate a version mismatch. The worker depends on internal ComfyUI APIs.
 
 ## Credits

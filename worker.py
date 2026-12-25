@@ -1,8 +1,11 @@
 """Private stage entry point. All ComfyUI changes live only in this process."""
+import concurrent.futures as cf
+import ctypes as ct
 import json
 import mmap
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -17,6 +20,39 @@ job = json.loads((out / "job.json").read_text(encoding="utf8"))
 width, height, count = job["size"]
 paths = {key: (models / value["path"]).resolve() for key, value in job["weights"].items()}
 original_open = safetensors.safe_open
+BLOCK_RANGES = {}
+
+
+class _MemoryRange(ct.Structure):
+    _fields_ = [("addr", ct.c_void_p), ("length", ct.c_size_t)]
+
+
+def _make_win32_mem_ops():
+    if sys.platform != "win32":
+        return None, None
+    try:
+        kernel32 = ct.windll.kernel32
+        kernel32.GetCurrentProcess.restype = ct.c_void_p
+        proc = kernel32.GetCurrentProcess()
+        unlock = kernel32.VirtualUnlock
+        unlock.argtypes = [ct.c_void_p, ct.c_size_t]
+        unlock.restype = ct.c_int
+        prefetch_fn = kernel32.PrefetchVirtualMemory
+        prefetch_fn.argtypes = [ct.c_void_p, ct.c_size_t, ct.POINTER(_MemoryRange), ct.c_ulong]
+        prefetch_fn.restype = ct.c_int
+
+        def prefetch_ranges(ranges):
+            if not ranges:
+                return
+            arr = (_MemoryRange * len(ranges))(*(_MemoryRange(p, n) for p, n in ranges))
+            prefetch_fn(proc, len(ranges), arr, 0)
+
+        return unlock, prefetch_ranges
+    except (AttributeError, OSError):
+        return None, None
+
+
+WIN32_UNLOCK, WIN32_PREFETCH = _make_win32_mem_ops()
 
 
 class MappedWeights:
@@ -24,6 +60,7 @@ class MappedWeights:
 
     def __init__(self, path):
         import comfy.utils
+        self.path = Path(path).resolve()
         with open(path, "rb") as f:
             self.data = memoryview(mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ))
         self.offset = 8 + int.from_bytes(self.data[:8], "little")
@@ -54,7 +91,17 @@ class MappedWeights:
         if a == b:
             return torch.empty(spec["shape"], dtype=dtype)
         view = self.data[self.offset + a:self.offset + b]
-        return torch.frombuffer(view, dtype=dtype).view(spec["shape"])
+        tensor = torch.frombuffer(view, dtype=dtype).view(spec["shape"])
+        if (b - a) >= 1048576:
+            if stage == "sample" and self.path in (paths["diffusion_models"], paths["loras"]):
+                hit = re.search(r"(?:^|[.])blocks[.](\d+)[.]", key)
+                if hit and "refiner" not in key:
+                    BLOCK_RANGES.setdefault(int(hit.group(1)), []).append((tensor.data_ptr(), b - a))
+            elif stage == "encode" and self.path == paths["text_encoders"]:
+                hit = re.search(r"(?:^|[.])layers[.](\d+)[.]", key)
+                if hit:
+                    BLOCK_RANGES.setdefault(int(hit.group(1)), []).append((tensor.data_ptr(), b - a))
+        return tensor
 
 
 def mapped_open(path, *args, **kwargs):
@@ -67,10 +114,25 @@ safetensors.safe_open = mapped_open
 import comfy.options
 comfy.options.enable_args_parsing()
 import torch
+import comfy.model_management
 import folder_paths
 import nodes
 
-torch.set_num_threads(3)
+if WIN32_PREFETCH is not None:
+    _orig_cast_to = comfy.model_management.cast_to
+
+    def _prefetch_before_cast_to(weight, dtype=None, device=None, non_blocking=False, copy=False, stream=None, r=None):
+        if device is not None and torch.device(device).type == "cuda":
+            raw = getattr(weight, "_qdata", weight)
+            if isinstance(raw, torch.Tensor) and raw.device.type == "cpu" and raw.is_contiguous():
+                nbytes = raw.numel() * raw.element_size()
+                if nbytes >= 1048576:
+                    WIN32_PREFETCH(((raw.data_ptr(), nbytes),))
+        return _orig_cast_to(weight, dtype=dtype, device=device, non_blocking=non_blocking, copy=copy, stream=stream, r=r)
+
+    comfy.model_management.cast_to = _prefetch_before_cast_to
+
+torch.set_num_threads(min(8, os.cpu_count() or 4))
 for key, path in paths.items():
     folder_paths.add_model_folder_path(key, str(path.parent), is_default=True)
     if Path(folder_paths.get_full_path_or_raise(key, path.name)).resolve() != path:
@@ -113,10 +175,51 @@ def keyframes():
     save_tensor(frames, "keyframes.pt")
 
 
+def _attach_block_memory_hooks(blocks, lookahead=False, wrap=False):
+    if not BLOCK_RANGES or (WIN32_UNLOCK is None and not lookahead):
+        return None
+    pool = cf.ThreadPoolExecutor(1) if (lookahead and WIN32_PREFETCH is not None) else None
+    pending = [None]
+    total = len(blocks)
+
+    def _make_pre(next_ranges):
+        def _pre(_mod, _inp):
+            if pending[0] is None or pending[0].done():
+                pending[0] = pool.submit(WIN32_PREFETCH, next_ranges)
+        return _pre
+
+    def _make_post(ranges):
+        def _post(_mod, _inp, _out):
+            for ptr, length in ranges:
+                WIN32_UNLOCK(ptr, length)
+        return _post
+
+    for idx, block in enumerate(blocks):
+        if pool is not None:
+            next_idx = (idx + 1) % total if wrap else idx + 1
+            next_ranges = BLOCK_RANGES.get(next_idx)
+            if next_ranges:
+                block.register_forward_pre_hook(_make_pre(next_ranges))
+        if WIN32_UNLOCK is not None:
+            ranges = BLOCK_RANGES.get(idx)
+            if ranges:
+                block.register_forward_hook(_make_post(ranges))
+    return pool
+
+
 def encode():
-    clip = nodes.CLIPLoader().load_clip(paths["text_encoders"].name, "minimax", "cpu")[0]
-    tokens = clip.tokenize(job["prompt"], images=input_images())
-    save_tensor(clip.encode_from_tokens_scheduled(tokens), "conditioning.pt")
+    device = "default" if job.get("encode_device", "cpu") == "gpu" else "cpu"
+    clip = nodes.CLIPLoader().load_clip(paths["text_encoders"].name, "minimax", device)[0]
+    pool = None
+    try:
+        lm = getattr(getattr(getattr(clip.cond_stage_model, "qwen3vl_32b", None), "transformer", None), "model", None)
+        if lm is not None and hasattr(lm, "layers"):
+            pool = _attach_block_memory_hooks(lm.layers, lookahead=(device == "default"))
+        tokens = clip.tokenize(job["prompt"], images=input_images())
+        save_tensor(clip.encode_from_tokens_scheduled(tokens), "conditioning.pt")
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
 
 
 def sample():
@@ -129,11 +232,18 @@ def sample():
     latent = h3._empty_av_latent(width, height, count)[0]
     model = nodes.UNETLoader().load_unet(paths["diffusion_models"].name, "default")[0]
     model = nodes.LoraLoaderModelOnly().load_lora_model_only(model, paths["loras"].name, 1.0)[0]
-    guide = cs.BasicGuider.execute(model, cond)[0]
-    sigmas = cs.BasicScheduler.execute(model, "simple", 4, 1.0)[0]
-    noise = cs.RandomNoise.execute(job["seed"])[0]
-    sampler = cs.KSamplerSelect.execute("res_multistep")[0]
-    result = cs.SamplerCustomAdvanced.execute(noise, guide, sampler, sigmas, latent)[0]
+    pool = None
+    try:
+        if hasattr(model.model.diffusion_model, "blocks"):
+            pool = _attach_block_memory_hooks(model.model.diffusion_model.blocks, lookahead=True, wrap=True)
+        guide = cs.BasicGuider.execute(model, cond)[0]
+        sigmas = cs.BasicScheduler.execute(model, "simple", 4, 1.0)[0]
+        noise = cs.RandomNoise.execute(job["seed"])[0]
+        sampler = cs.KSamplerSelect.execute("res_multistep")[0]
+        result = cs.SamplerCustomAdvanced.execute(noise, guide, sampler, sigmas, latent)[0]
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
     video = result["samples"].unbind()[0].cpu().clone()
     if not torch.isfinite(video).all():
         raise ValueError("Non-finite latent")

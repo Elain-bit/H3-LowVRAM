@@ -57,7 +57,7 @@ class PipelineTests(unittest.TestCase):
                 file = "keyframes.pt" if stage == "keyframes" else run.ARTIFACTS[run.STAGES.index(stage)]
                 (out / file).write_bytes(stage.encode())
 
-            argv = ["run.py", "--comfy", tmp, "--out", str(out)]
+            argv = ["run.py", "--comfy", tmp, "--out", str(out), "--no-cache"]
             expected = list(run.STAGES)
             if images:
                 from PIL import Image
@@ -83,6 +83,86 @@ class PipelineTests(unittest.TestCase):
                     argv.extend(["--seed", "32"])
                 with self.assertRaises(SystemExit):
                     run.main()
+
+    def test_cross_task_cache_invalidation_recovery_and_privacy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "cache"
+            (root / "comfy_extras").mkdir()
+            (root / "comfy_extras/nodes_minimax_h3.py").touch()
+            (root / "nodes.py").touch()
+            (root / "comfyui_version.py").write_text('__version__ = "0.42.1"\n', encoding="utf8")
+
+            from PIL import Image
+            img_a = root / "secret_dir_first.png"
+            img_b = root / "secret_dir_last.png"
+            Image.new("RGB", (64, 32), (10, 20, 30)).save(img_a)
+            Image.new("RGB", (64, 32), (40, 50, 60)).save(img_b)
+            secret_prompt = "PRIVATE_PROMPT_TOKEN_98765"
+
+            calls = []
+
+            def fake(cmd, **kwargs):
+                if cmd[1] == "-c":
+                    return
+                stage = cmd[3]
+                out_dir = Path(cmd[4])
+                calls.append((stage, cmd))
+                file = "keyframes.pt" if stage == "keyframes" else run.ARTIFACTS[run.STAGES.index(stage)]
+                (out_dir / file).write_bytes(f"{stage}:{out_dir.name}".encode())
+
+            def invoke(out_name, *, prompt=secret_prompt, size="320x192x5", seed="31",
+                       first=img_a, last=img_b, encode_device="gpu", no_cache=False):
+                calls.clear()
+                argv = ["run.py", "--comfy", tmp, "--out", str(root / out_name),
+                        "--cache-dir", str(cache_dir), "--prompt", prompt,
+                        "--size", size, "--seed", seed, "--encode-device", encode_device,
+                        "--first-frame", str(first), "--last-frame", str(last)]
+                if no_cache:
+                    argv.append("--no-cache")
+                with patch("sys.argv", argv), patch("run.check_models"), patch("run.video_check"), \
+                        patch("run.subprocess.run", side_effect=fake):
+                    run.main()
+                return [stage for stage, _ in calls]
+
+            # 1. Cold start populates cache (GPU encode uses --reserve-vram, not --novram)
+            ran = invoke("run1")
+            self.assertEqual(ran, ["encode", "keyframes", "sample", "decode"])
+            self.assertIn("--reserve-vram", calls[0][1])
+
+            # Privacy check: cache JSON must not store raw prompt or image paths
+            meta_files = list(cache_dir.rglob("*.json"))
+            self.assertEqual(len(meta_files), 2)
+            for mf in meta_files:
+                text = mf.read_text(encoding="utf8")
+                self.assertNotIn(secret_prompt, text)
+                self.assertNotIn("secret_dir_first", text)
+                self.assertNotIn("secret_dir_last", text)
+
+            # 2. Seed change hits both encode and keyframes caches
+            self.assertEqual(invoke("run2", seed="32"), ["sample", "decode"])
+
+            # 3. Prompt change misses encode, but still hits keyframes cache
+            self.assertEqual(invoke("run3", prompt="Different motion prompt"), ["encode", "sample", "decode"])
+
+            # 4. Frame count change hits encode cache, misses keyframes cache (index depends on count)
+            self.assertEqual(invoke("run4", size="320x192x22"), ["keyframes", "sample", "decode"])
+
+            # 5. Swapping image order misses both encode and keyframes caches
+            self.assertEqual(invoke("run5", first=img_b, last=img_a), ["encode", "keyframes", "sample", "decode"])
+
+            # 6. Switching encode device to cpu misses encode cache (and uses --novram)
+            ran_cpu = invoke("run6", encode_device="cpu")
+            self.assertEqual(ran_cpu, ["encode", "sample", "decode"])
+            self.assertIn("--novram", calls[0][1])
+
+            # 7. Crash recovery: corrupt cached .pt file is automatically evicted and recomputed
+            for pt in (cache_dir / "encode").glob("*.pt"):
+                pt.write_bytes(b"corrupted")
+            self.assertEqual(invoke("run7", seed="33"), ["encode", "sample", "decode"])
+
+            # 8. --no-cache bypasses cache completely
+            self.assertEqual(invoke("run8", seed="34", no_cache=True), ["encode", "keyframes", "sample", "decode"])
 
 
 if __name__ == "__main__":

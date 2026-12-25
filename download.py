@@ -1,4 +1,4 @@
-"""Download only the four files for silent T2V, after reviewing upstream terms."""
+"""Download only the four files for silent T2V and I2V, after reviewing upstream terms."""
 import argparse
 from pathlib import Path
 
