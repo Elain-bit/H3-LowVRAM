@@ -27,6 +27,20 @@ class PipelineTests(unittest.TestCase):
         run.video_check(clip, (1344, 768, 124))
 
     def test_resume(self):
+        self.exercise_resume(0)
+
+    def test_first_frame(self):
+        self.exercise_resume(1)
+
+    def test_both_frames(self):
+        self.exercise_resume(2)
+
+    def test_tail_only(self):
+        with patch("sys.argv", ["run.py", "--comfy", ".", "--last-frame", "x.jpg"]):
+            with self.assertRaises(SystemExit):
+                run.main()
+
+    def exercise_resume(self, images):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out = root / "output"
@@ -40,13 +54,22 @@ class PipelineTests(unittest.TestCase):
                     return
                 stage = cmd[3]
                 calls.append(stage)
-                (out / run.ARTIFACTS[run.STAGES.index(stage)]).write_bytes(stage.encode())
+                file = "keyframes.pt" if stage == "keyframes" else run.ARTIFACTS[run.STAGES.index(stage)]
+                (out / file).write_bytes(stage.encode())
 
             argv = ["run.py", "--comfy", tmp, "--out", str(out)]
+            expected = list(run.STAGES)
+            if images:
+                from PIL import Image
+                expected.insert(1, "keyframes")
+                for i, option in enumerate(["--first-frame", "--last-frame"][:images]):
+                    image = root / f"image {i}.png"
+                    Image.new("RGB", (64, 32), (i, 5, 10)).save(image)
+                    argv.extend([option, str(image)])
             with patch("sys.argv", argv), patch("run.check_models"), patch("run.video_check"), \
                     patch("run.subprocess.run", side_effect=fake):
                 run.main()
-                self.assertEqual(calls, list(run.STAGES))
+                self.assertEqual(calls, expected)
                 calls.clear()
                 argv.append("--resume")
                 run.main()
@@ -54,7 +77,10 @@ class PipelineTests(unittest.TestCase):
                 (out / "latent.pt").write_bytes(b"bad")
                 run.main()
                 self.assertEqual(calls, ["sample", "decode"])
-                argv.extend(["--seed", "32"])
+                if images:
+                    Image.new("RGB", (64, 32), "blue").save(image)
+                else:
+                    argv.extend(["--seed", "32"])
                 with self.assertRaises(SystemExit):
                     run.main()
 

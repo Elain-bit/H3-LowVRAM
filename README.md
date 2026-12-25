@@ -12,17 +12,18 @@
 
 ## 如何装下约 41.4 GB 的权重
 
-三个进程依次运行，每步完成后退出，让 Windows 回收该进程的内存和显存。中间文件保存在同一个任务目录。
+文生视频使用三个进程，带图时多一个关键帧编码进程。各阶段依次运行，每步完成后退出，让 Windows 回收该进程的内存和显存。中间文件保存在同一个任务目录。
 
 | 阶段 | 计算方式 | 输出 |
 | --- | --- | --- |
 | 提示词编码 | CPU 加载 Qwen3-VL 32B NVFP4 AWQ | conditioning.pt |
+| 关键帧编码（可选） | 视频 VAE 独立编码首图和可选尾图 | keyframes.pt |
 | 视频采样 | 剪枝 INT8 FL2VA + 4 步 Turbo LoRA，ComfyUI 的 --novram 模式 | latent.pt |
 | 视频解码 | 视频 VAE 使用 --lowvram，逐帧送入 FFmpeg | video.mp4 |
 
 只读文件映射让系统按需调入权重页。运行时仍需要足够的系统提交空间、磁盘带宽和 GPU 显存。内存吃紧时电脑可能明显卡顿。程序不修改页面文件、驱动或 ComfyUI 源码，也不启动网络服务。
 
-**当前范围** 仅验证了文生视频。没有首尾帧、参考图、音频、Web UI 或多任务并发。请先用默认的 5 帧测试连通性，再跑正式样片。
+**当前范围** 支持文生视频、单张首图和首尾双图。暂不支持多参考图、音频、Web UI 或多任务并发。请先用默认的 5 帧测试连通性，再跑正式样片。
 
 ## 1. 准备环境
 
@@ -77,6 +78,22 @@ py -3.13 -m venv "$Comfy\.venv"
 ```
 
 尺寸格式为 宽x高x帧数。宽高为 32 的倍数，面积最多 1344×768，帧数限定 5、22、39、56、73、90、107、124。短片测试的运动质量可能较低。每次新任务请使用不同的空目录。
+
+## 图生视频与首尾帧
+
+[首图](examples/first.png) · [尾图](examples/last.png) · [单图样片](examples/first-only.mp4) · [首尾帧样片](examples/first-last.mp4)（均为 AI 生成）
+
+用 --first-frame 指定第一帧，添加 --last-frame 指定结束画面。提示词描述动作、运镜和变化。两个输入都是本地静态 PNG、JPEG 或 WebP，尾帧不能单独使用。无需增加模型。
+
+```powershell
+# 单图，镜头保持固定
+& $Py run.py --comfy $Comfy --models $Models --size 512x288x39 --first-frame "examples/first.png" --prompt "A green leaf falls onto the clear pond, sending circular ripples across the surface. Fixed camera." --out runs\single
+
+# 首尾帧，用中间动作衔接
+& $Py run.py --comfy $Comfy --models $Models --size 512x288x39 --first-frame "examples/first.png" --last-frame "examples/last.png" --prompt "A green leaf falls onto the clear pond, sending circular ripples across the surface. Fixed camera." --out runs\pair
+```
+
+输入会按 EXIF 方向旋转、居中裁切到目标比例并缩放。建议两图比例、构图和光照接近。竖屏可使用 288x512x39。模型根据图像生成关键帧，不会强行拼入原图，细节可能变化。用 --resume 时请再次指定原始图片，程序会核对文件内容哈希。任务目录含图像特征，按私密素材管理。
 
 ## 4. 中断后继续
 

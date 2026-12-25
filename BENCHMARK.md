@@ -39,7 +39,7 @@ Get-FileHash examples/leaf.mp4,runs/leaf/video.mp4 -Algorithm SHA256
 ffprobe -v error -show_entries stream=width,height,nb_frames,r_frame_rate,duration runs/leaf/video.mp4
 ```
 
-The CPU-only tests need Python 3.11+ and FFmpeg. They cover CLI constraints, the weight manifest, reference video metadata and mocked stage recovery. They do not run the GPU model.
+The CPU-only tests need Python 3.11+, Pillow and FFmpeg. They cover CLI constraints, the weight manifest, reference video metadata and mocked stage recovery. They do not run the GPU model.
 
 ```powershell
 python -m unittest discover -s tests -v
@@ -59,3 +59,16 @@ One fresh job using this repository and the default prompt, with an empty output
 三个进程合计约 14 分 27 秒，未复用提示词缓存。此数据只代表一次实测，不包含模型下载、首次校验或环境检查。输出与开发阶段的绿叶样片逐字节相同。
 
 MP4 SHA-256: `67389f4cc18e725fa9402ea74379bc4872f1e8aaa638108e20f611938ad5ba3d`
+
+## Image conditioning / 首尾帧测试
+
+AI-generated inputs from frames 0 and 72 of the original leaf sequence. Same seed (31), prompt, 512×288, 39 frames at 24 fps, four steps. Each test used a fresh job. The two resulting clips are 1.625 seconds long.
+
+| Input | Text + vision | Keyframe VAE | Sampling | Export | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 144.70 s | 20.04 s | 323.68 s | 18.28 s | 506.70 s |
+| First + last | 191.42 s | 20.09 s | 319.78 s | 18.24 s | 549.53 s |
+
+Mean absolute RGB error (0–255) of the decoded final frame against the fitted target fell from 32.63 to 19.03 when the last image was supplied. This measures endpoint alignment on one example, not perceptual quality or motion. No input frames were spliced into the videos.
+
+首图模式与首尾双图模式分别完整跑通。以上仅为一次短片测试，不代表 768p 图生视频已验证。使用 README 中带图的命令复现。

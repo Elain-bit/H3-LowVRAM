@@ -83,15 +83,49 @@ def save_tensor(value, filename):
     tmp.replace(out / filename)
 
 
+def input_images():
+    import hashlib
+    import numpy as np
+    from PIL import Image, ImageOps
+
+    images = []
+    for path, expected in zip(json.loads(os.environ.get("H3_INPUTS", "[]")),
+                              job.get("images", []), strict=True):
+        with open(path, "rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != expected:
+                raise ValueError("Input image changed during generation")
+            f.seek(0)
+            with Image.open(f) as raw:
+                rgb = ImageOps.exif_transpose(raw).convert("RGB")
+                fitted = ImageOps.fit(rgb, (width, height), method=Image.Resampling.LANCZOS)
+                images.append(torch.from_numpy(np.array(fitted)).float().div_(255).unsqueeze(0))
+    return images
+
+
+def keyframes():
+    vae = nodes.VAELoader().load_vae(paths["vae"].name)[0]
+    frames = []
+    for index, image in zip((0, count - 1), input_images()):
+        latent = vae.encode(image).cpu()
+        if not torch.isfinite(latent).all():
+            raise ValueError("Invalid keyframe latent")
+        frames.append({"resolved_frame_index": index, "latent": latent})
+    save_tensor(frames, "keyframes.pt")
+
+
 def encode():
     clip = nodes.CLIPLoader().load_clip(paths["text_encoders"].name, "minimax", "cpu")[0]
-    tokens = clip.tokenize(job["prompt"], images=[])
+    tokens = clip.tokenize(job["prompt"], images=input_images())
     save_tensor(clip.encode_from_tokens_scheduled(tokens), "conditioning.pt")
 
 
 def sample():
     from comfy_extras import nodes_custom_sampler as cs, nodes_minimax_h3 as h3
     cond = torch.load(out / "conditioning.pt", map_location="cpu", weights_only=True)
+    if job.get("images"):
+        import node_helpers
+        frames = torch.load(out / "keyframes.pt", map_location="cpu", weights_only=True)
+        cond = node_helpers.conditioning_set_values(cond, {"minimax_keyframes": frames})
     latent = h3._empty_av_latent(width, height, count)[0]
     model = nodes.UNETLoader().load_unet(paths["diffusion_models"].name, "default")[0]
     model = nodes.LoraLoaderModelOnly().load_lora_model_only(model, paths["loras"].name, 1.0)[0]
@@ -128,4 +162,4 @@ def decode():
 
 
 with torch.inference_mode():
-    {"encode": encode, "sample": sample, "decode": decode}[stage]()
+    {"encode": encode, "keyframes": keyframes, "sample": sample, "decode": decode}[stage]()

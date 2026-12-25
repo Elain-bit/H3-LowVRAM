@@ -10,9 +10,9 @@ Powered by MiniMax H3. This independent experiment rendered a silent 1344 × 768
 
 ## How it works
 
-A small supervisor starts three separate Python processes. Process exit releases the previous stage's allocations. Read-only memory maps let Windows page model weights in on demand. The CPU prompt encoder writes conditioning.pt. The pruned INT8 FL2VA model with the four-step Turbo LoRA runs in ComfyUI's --novram mode and writes latent.pt. The video VAE runs in --lowvram mode and pipes RGB frames to FFmpeg for H.264 output.
+A small supervisor starts three separate Python processes for text input and a fourth VAE encoding process for image inputs. Process exit releases the previous stage's allocations. Read-only memory maps let Windows page model weights in on demand. The CPU prompt encoder writes conditioning.pt. The pruned INT8 FL2VA model with the four-step Turbo LoRA runs in ComfyUI's --novram mode and writes latent.pt. The video VAE runs in --lowvram mode and pipes RGB frames to FFmpeg for H.264 output.
 
-Only text-to-video is supported. No GUI, audio, reference images, first/last frame controls or model weights are included. No changes to Windows settings or ComfyUI source files are required. Memory pressure can temporarily slow down the whole machine.
+Text-to-video, first-frame and first/last-frame generation are supported. No GUI, audio, multi-reference conditioning or weights are included. No changes to Windows settings or ComfyUI source files are required. Memory pressure can temporarily slow down the whole machine.
 
 ## Setup
 
@@ -55,6 +55,17 @@ Review the [upstream model license](https://huggingface.co/MiniMaxAI/MiniMax-H3/
 Use a fresh directory per job. Dimensions must be multiples of 32 with area up to 1344 × 768. Allowed frame counts are 5, 22, 39, 56, 73, 90, 107 and 124. Output is video.mp4 in the chosen directory. The job.json file includes the prompt.
 
 To recover from an interruption, repeat the same command with --resume. The supervisor checks the job configuration and recorded hashes, then restarts at the first incomplete stage. Sampling restarts from step one if interrupted. Use a new directory after software changes. Only load trusted checkpoints and your own run directories.
+
+## Image to video
+
+AI-generated [start](examples/first.png) · [end](examples/last.png) · [single input](examples/first-only.mp4) · [both inputs](examples/first-last.mp4)
+
+Supply a local PNG, JPEG or WebP still with --first-frame. Optionally add --last-frame. Both are auto-oriented and center-cropped to the requested aspect ratio. Use a motion prompt. Keyframes guide the model and are not pasted into the output. Keep both originals for --resume, which checks content hashes. Treat stored image features as private.
+
+```powershell
+& $Py run.py --comfy $Comfy --models $Models --size 512x288x39 --first-frame examples/first.png --prompt "A green leaf falls onto the clear pond, sending circular ripples across the surface. Fixed camera." --out runs\single
+& $Py run.py --comfy $Comfy --models $Models --size 512x288x39 --first-frame examples/first.png --last-frame examples/last.png --prompt "A green leaf falls onto the clear pond, sending circular ripples across the surface. Fixed camera." --out runs\pair
+```
 
 ## Troubleshooting
 
