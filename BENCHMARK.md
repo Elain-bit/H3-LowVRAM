@@ -71,4 +71,18 @@ AI-generated inputs from frames 0 and 72 of the original leaf sequence. Same see
 
 Mean absolute RGB error (0–255) of the decoded final frame against the fitted target fell from 32.63 to 19.03 when the last image was supplied. This measures endpoint alignment on one example, not perceptual quality or motion. No input frames were spliced into the videos.
 
-首图模式与首尾双图模式分别完整跑通。以上仅为一次短片测试，不代表 768p 图生视频已验证。使用 README 中带图的命令复现。
+首图模式与首尾双图模式分别完整跑通。以上是 512×288 短片测试。使用 README 中带图的命令复现。
+
+## 768p first and last frames / 768p 首尾帧实测
+
+The same two AI-generated input PNGs, motion prompt and seed 31 as the paired test above. Change --size to 1344x768x124 and --out to runs/ends768. Silent MP4, 124 frames at 24 fps, 5.167 seconds. One fresh job on the same laptop.
+
+| Stage | Seconds |
+| --- | ---: |
+| Text + vision | 578.81 |
+| Keyframe VAE | 16.18 |
+| Sampling | 756.62 |
+| Decode + export | 43.04 |
+| Total | 1394.65 |
+
+四个阶段合计约 23 分 15 秒。解码后首帧、末帧与各自原图的 RGB 平均绝对误差分别为 6.90 和 7.84（0–255）。这是双图单次实测，未测试相同分辨率下的单图模式。
