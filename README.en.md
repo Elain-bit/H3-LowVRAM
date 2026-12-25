@@ -79,6 +79,26 @@ For drag-and-drop image upload, live stage progress and history playback without
 
 Configured paths are saved locally in gitignored `webui.local.json`; afterwards you can double-click `start_webui.bat`.
 
+## Local MCP Server (optional)
+
+`mcp_server.py` implements a zero-dependency stdio MCP server exposing `h3_check_environment`, `h3_start_generation`, `h3_job_status`, `h3_cancel_job`, and `h3_list_videos` with single-job locking. Add it to your MCP client's `mcp_config.json` (adjust paths to your local checkout):
+
+```json
+{
+  "mcpServers": {
+    "h3-lowvram": {
+      "command": "D:\\AI\\ComfyUI\\.venv\\Scripts\\python.exe",
+      "args": ["-u", "D:\\path\\to\\H3-LowVRAM\\mcp_server.py"],
+      "env": {
+        "PYTHONUTF8": "1",
+        "H3_COMFY": "D:\\AI\\ComfyUI",
+        "H3_MODELS": "D:\\AI\\ComfyUI\\models"
+      }
+    }
+  }
+}
+```
+
 ## Troubleshooting
 
 - Windows error 1455 or a process disappearing often means system commit pressure. Close other GPU and memory-intensive programs, check free disk space and Windows Task Manager. The test laptop used a system-managed page file.

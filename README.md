@@ -105,6 +105,26 @@ py -3.13 -m venv "$Comfy\.venv"
 
 首次填写并启动任务后，目录会自动保存在本地 `webui.local.json`（已列入 `.gitignore`），之后在项目目录直接双击 **`start_webui.bat`** 即可自动打开浏览器，支持拖入首图/尾图、快捷分辨率预设、实时 4 阶段进度条与历史成片预览。
 
+## 作为本地 MCP Server 给其他 Agent 调用（可选）
+
+项目内置零额外依赖的 stdio MCP 服务 [mcp_server.py](mcp_server.py)，可接入 Antigravity、Cursor、Claude Desktop、Codex 等支持 MCP 的客户端，提供 `h3_check_environment`、`h3_start_generation`、`h3_job_status`、`h3_cancel_job`、`h3_list_videos` 五个工具（内置单任务锁防爆内存）。在客户端的 `mcp_config.json` 中添加（将路径改为本机实际位置，或在同目录配置 `webui.local.json`）：
+
+```json
+{
+  "mcpServers": {
+    "h3-lowvram": {
+      "command": "D:\\AI\\ComfyUI\\.venv\\Scripts\\python.exe",
+      "args": ["-u", "D:\\path\\to\\H3-LowVRAM\\mcp_server.py"],
+      "env": {
+        "PYTHONUTF8": "1",
+        "H3_COMFY": "D:\\AI\\ComfyUI",
+        "H3_MODELS": "D:\\AI\\ComfyUI\\models"
+      }
+    }
+  }
+}
+```
+
 ## 4. 跨任务缓存与中断续跑
 
 程序默认启用跨任务特征缓存（默认目录 `.cache/`，可用 `--cache-dir` 自定义或 `--no-cache` 禁用）：
