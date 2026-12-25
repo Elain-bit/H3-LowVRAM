@@ -1,0 +1,11 @@
+H3-LowVRAM is an independent experimental project. Powered by MiniMax H3.
+The project scripts are licensed under GPL-3.0-only. See LICENSE.
+This repository includes no model weights, ComfyUI checkout or FFmpeg binary.
+
+MiniMax H3 is licensed under the MiniMax H3 Community License Agreement, Copyright © 2026 MiniMax. All Rights Reserved.
+https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE
+
+Check the applicable licenses for each model, encoder, LoRA and dependency
+before use or redistribution. The project code license does not grant any
+rights to those third-party materials. The sample video and its contact sheet
+are AI-generated examples, separate from the code license.

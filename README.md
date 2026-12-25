@@ -1,0 +1,103 @@
+# H3-LowVRAM
+
+**在 8 GB 显存、16 GB 内存的 Windows 笔记本上用 MiniMax H3 生成 768p 短片。**
+
+[English](README.en.md) · [运行记录](BENCHMARK.md) · [下载 AI 生成的样片](examples/leaf.mp4) · [代码许可](LICENSE)
+
+![AI 生成的样片，绿叶落入水面，涟漪向四周散开](examples/frames.jpg)
+
+> Powered by MiniMax H3 · 非官方实验项目。上图和样片均由 AI 生成。本仓库只提供推理脚本和示例，不附带模型权重。
+
+在 RTX 5070 Laptop 8 GB、16 GB 系统内存和 NVMe SSD 上，实测生成 **1344 × 768、124 帧、24 fps、5.17 秒**的静音 MP4。从提示词编码到导出，三个阶段合计 **14 分 27 秒**，不含下载和启动前校验。[查看实测明细](BENCHMARK.md)。这里的 8 GB + 16 GB 是一台机器的测试配置，不能当作官方最低配置或对所有同容量设备的保证。
+
+## 如何装下约 41.4 GB 的权重
+
+三个进程依次运行，每步完成后退出，让 Windows 回收该进程的内存和显存。中间文件保存在同一个任务目录。
+
+| 阶段 | 计算方式 | 输出 |
+| --- | --- | --- |
+| 提示词编码 | CPU 加载 Qwen3-VL 32B NVFP4 AWQ | conditioning.pt |
+| 视频采样 | 剪枝 INT8 FL2VA + 4 步 Turbo LoRA，ComfyUI 的 --novram 模式 | latent.pt |
+| 视频解码 | 视频 VAE 使用 --lowvram，逐帧送入 FFmpeg | video.mp4 |
+
+只读文件映射让系统按需调入权重页。运行时仍需要足够的系统提交空间、磁盘带宽和 GPU 显存。内存吃紧时电脑可能明显卡顿。程序不修改页面文件、驱动或 ComfyUI 源码，也不启动网络服务。
+
+**当前范围** 仅验证了文生视频。没有首尾帧、参考图、音频、Web UI 或多任务并发。请先用默认的 5 帧测试连通性，再跑正式样片。
+
+## 1. 准备环境
+
+- Windows x64、支持 CUDA 的 NVIDIA 显卡、NVMe SSD。已有 ComfyUI 时建议另留至少 60 GB 空间，下载缓存和系统页面文件可能需要更多。
+- 参考环境为 Python 3.13.12、[ComfyUI v0.42.1](https://github.com/Comfy-Org/ComfyUI/tree/v0.42.1)、PyTorch 2.12.1+cu130、驱动 617.42。使用 ComfyUI 的原生节点，不需要第三方节点。版本变化可能影响内部接口。
+- 安装 [FFmpeg](https://ffmpeg.org/download.html)，确保 ffmpeg 和 ffprobe 在 PATH 中，包含 libx264 编码器。
+
+在项目根目录打开 PowerShell。已有 ComfyUI 的用户把下面两个路径改成实际位置。目录中应直接包含 nodes.py 和 comfy_extras 文件夹。
+
+```powershell
+$Comfy = "D:\AI\ComfyUI"
+$Py = "$Comfy\.venv\Scripts\python.exe"
+$Models = "$Comfy\models"
+& $Py -c "import torch; print(torch.__version__, torch.cuda.get_device_name(0))"
+ffmpeg -version
+```
+
+从零安装时可先按照 [ComfyUI 安装指南](https://github.com/Comfy-Org/ComfyUI#manual-install-windows-linux) 准备独立环境。下面是参考命令，需要 Git、Python 3.13 和支持 CUDA 13 的驱动。已有可用环境请跳过，不要覆盖原有安装。
+
+```powershell
+git clone --branch v0.42.1 --depth 1 https://github.com/Comfy-Org/ComfyUI.git $Comfy
+py -3.13 -m venv "$Comfy\.venv"
+& $Py -m pip install torch==2.12.1 torchvision torchaudio --index-url https://download.pytorch.org/whl/cu130
+& $Py -m pip install -r "$Comfy\requirements.txt"
+```
+
+## 2. 获取权重
+
+先阅读 [MiniMax H3 社区许可](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE)，确认所在地区、用途和商业使用条件。代码开源许可不授予模型使用权。
+
+已有模型可直接指定其根目录。对照 [models.json](models.json) 放置 4 个文件，保留 diffusion_models、text_encoders、loras、vae 子目录。也可以从 [Comfy-Org 模型仓库](https://huggingface.co/Comfy-Org/MiniMax-H3) 下载。以下下载命令会传输约 41.43 GB，已有正确文件会跳过。
+
+```powershell
+& $Py -m pip install huggingface_hub
+& $Py download.py --models $Models --download
+& $Py run.py --comfy $Comfy --models $Models --verify --check
+```
+
+模型也可以放在其他盘。首次运行务必校验 SHA-256。只使用可信的权重、ComfyUI 环境和自己生成的任务目录。
+
+## 3. 生成第一条视频
+
+```powershell
+# 5 帧小测试，验证各阶段能否完成
+& $Py run.py --comfy $Comfy --models $Models --out runs\smoke
+
+# 复现绿叶样片，使用默认英文提示词和种子 31
+& $Py run.py --comfy $Comfy --models $Models --size 1344x768x124 --out runs\leaf
+
+# 换一个镜头
+& $Py run.py --comfy $Comfy --models $Models --size 960x544x124 --seed 42 --prompt "A paper boat drifts down a quiet stream in warm sunlight." --out runs\boat
+```
+
+尺寸格式为 宽x高x帧数。宽高为 32 的倍数，面积最多 1344×768，帧数限定 5、22、39、56、73、90、107、124。短片测试的运动质量可能较低。每次新任务请使用不同的空目录。
+
+## 4. 中断后继续
+
+在原命令末尾加上 --resume，使用相同提示词、种子、尺寸、权重和输出目录。
+
+```powershell
+& $Py run.py --comfy $Comfy --models $Models --size 1344x768x124 --out runs\leaf --resume
+```
+
+每步记录耗时和 SHA-256。若采样未完成，会重做整个采样阶段。若解码失败，可复用已保存的 latent.pt。更换代码或环境后建议新建输出目录。job.json 含完整提示词，分享前请检查。
+
+## 常见问题
+
+- **提示 buffer is not writable**　权重使用只读映射，PyTorch 可能显示这条警告。禁止原地修改映射张量。该方式仅在测试过的推理路径中使用，训练、合并权重或第三方补丁可能导致崩溃。
+- **WinError 1455 或进程退出**　先关闭占用内存的程序，检查任务管理器中的“已提交”和系统盘余量。不要同时运行其他生成任务。实测机器启用了 Windows 自动管理的页面文件。
+- **显存不足**　确认未同时启动 ComfyUI 桌面服务。先试 512x288x22 或 960x544x124，降低尺寸会改变画面。
+- **找不到节点或 _TYPES**　核对 Python 环境和 ComfyUI 版本。脚本使用了非公开接口。
+- **下载中断**　使用相同命令重试。校验失败时先核对文件来源，不要跳过校验。
+
+## 致谢和许可
+
+[MiniMax H3](https://github.com/MiniMax-AI/MiniMax-H3) · [ComfyUI](https://github.com/Comfy-Org/ComfyUI) · [Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo) · [Magnitude](https://github.com/magnitudedev/magnitude)
+
+Magnitude 的分层加载思路启发了本实验。运行时使用 ComfyUI，未集成 Magnitude 引擎。代码采用 GPL-3.0-only，模型、依赖和示例的相关说明见 [NOTICE](NOTICE)。欢迎提交可复现实测，注明硬件、软件版本、各阶段耗时和是否复用缓存。
