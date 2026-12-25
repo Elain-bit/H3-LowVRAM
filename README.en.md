@@ -12,7 +12,7 @@ Powered by MiniMax H3. This independent experiment rendered silent 1344 × 768 v
 
 A small supervisor starts three separate Python processes for text input and a fourth VAE encoding process for image inputs. Process exit releases the previous stage's allocations. Read-only memory maps let Windows page model weights in on demand. By default, `--encode-device gpu` runs Qwen3-VL 32B NVFP4 with GPU partial offloading (`--reserve-vram 1.5`, peak ~4.9–5.4 GB VRAM; pass `--encode-device cpu` to fall back to CPU). The pruned INT8 FL2VA model with the four-step Turbo LoRA runs in ComfyUI's `--novram` mode paired with `PrefetchVirtualMemory` (before CUDA transfer plus 1-block lookahead) and per-block `VirtualUnlock` working-set trimming, writing `latent.pt` bit-identically. The video VAE runs in `--lowvram` mode and pipes RGB frames to FFmpeg for H.264 output.
 
-Text-to-video, first-frame and first/last-frame generation are supported. No GUI, audio, multi-reference conditioning or weights are included. No changes to Windows settings or ComfyUI source files are required. Memory pressure can temporarily slow down the whole machine.
+Text-to-video, first-frame, first/last-frame generation and a lightweight local Web UI (`webui.py` / `start_webui.bat`, bound strictly to `127.0.0.1`) are supported. No audio, multi-reference conditioning or weights are included. No changes to Windows settings or ComfyUI source files are required. Memory pressure can temporarily slow down the whole machine.
 
 ## Setup
 
@@ -68,6 +68,16 @@ Supply a local PNG, JPEG or WebP still with --first-frame. Optionally add --last
 & $Py run.py --comfy $Comfy --models $Models --size 512x288x39 --first-frame examples/first.png --prompt "A green leaf falls onto the clear pond, sending circular ripples across the surface. Fixed camera." --out runs\single
 & $Py run.py --comfy $Comfy --models $Models --size 512x288x39 --first-frame examples/first.png --last-frame examples/last.png --prompt "A green leaf falls onto the clear pond, sending circular ripples across the surface. Fixed camera." --out runs\pair
 ```
+
+## Local Web UI (optional)
+
+For drag-and-drop image upload, live stage progress and history playback without extra dependencies or VRAM overhead, launch the localhost-only Web UI (delegates all work to `run.py`):
+
+```powershell
+& $Py -u webui.py --comfy $Comfy --models $Models
+```
+
+Configured paths are saved locally in gitignored `webui.local.json`; afterwards you can double-click `start_webui.bat`.
 
 ## Troubleshooting
 

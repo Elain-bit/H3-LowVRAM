@@ -21,3 +21,4 @@ Thumbs.db
 .DS_Store
 !examples/first-only.mp4
 !examples/first-last.mp4
+webui.local.json
