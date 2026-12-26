@@ -44,8 +44,11 @@ The 17.7% figure concerns sampling only. Power throttling changed during the ref
 |---|---:|---:|---:|---:|---:|
 | 768p 快速成片重新导出，前三项已缓存 | 0.07 | 0.00 | 0.03 | 72.48 | 72.75 |
 | 1080p 标准模式，全部重算 | 131.65 | 32.17 | 3807.84 | 133.85 | 4105.65 |
+| 1080p 快速模式，前两项已缓存 | 0.11 | 0.02 | 3508.20 | 130.76 | 3639.18 |
 
 标准模式成片经 FFprobe 及完整解码核验，H.264 / yuv420p，1920×1080，124 帧，5.166667 秒，未检出重复相邻帧。PyTorch 采样峰值分配 6458 MiB，显卡还需要驱动和其他应用的显存。这个数字不能直接用作最低显存。首尾帧误差为 5.563 和 5.893。成片 SHA-256 为 `8ba6f65afc130d36fd5c2e2581357e562253e8aa85b945660884817b0c434952`。放大版使用不同的采样模式，画面差异包含采样算法的影响。
+
+快速模式的 1080p 采样用时比标准模式缩短 7.9%。后几步的显存余量一度低于 200 MiB。快速样片也通过 124 帧完整解码，首尾误差为 5.627 和 5.970，相邻重复帧为零。首尾构图接近，落水姿态和水纹有差异。建议优先使用标准模式，显存紧张时使用 768p 后放大。
 
 Standard full HD sampling succeeded on the 8 GB test machine. The 1920×1088 canvas was center-cropped to 1920×1080. The 72.75 s export used an existing 768p latent and excludes its original generation cost. Both outputs passed a full 124-frame decode. Portrait full HD has only been checked at the export-filter level.
 
@@ -142,3 +145,7 @@ Key measurements and lossless verification:
 - **Visual fidelity**: baseline first-frame RGB MAE vs fitted `examples/first.png` is `7.08` (MP4 SHA-256 `928a1f8b79bd199b2d7001109ea3ea3283ace1ce529b5beb2988853f698f36b1`); optimized cold run first-frame MAE is `7.12` (MP4 SHA-256 `f2fe3cab23a37e938017a2551c113770d29507d8f3c89b9987e2cd92cf6932fe`), visually indistinguishable in frame-by-frame inspection.
 
 同机同参数下，768p 单图冷启动总耗时由 **19 分 00 秒（1139.80 s）降至 9 分 08 秒（548.18 s，提速 2.08 倍）**，分辨率、帧数、4 步采样器、种子与编码质量参数保持不变。命中跨任务特征缓存（如仅换种子）时可再省去编码和关键帧阶段，总耗时约 **8 分 23 秒**。
+
+## 中文文生视频 / Chinese text-to-video
+
+仅输入 [纸船中文提示词](examples/boat-zh.txt)，种子 42，512×288，39 帧。两版均生成了从左向右漂移的橙红色纸船，完整解码通过，未检出相邻重复帧。标准 4 步采样 101.06 秒，全流程 152.64 秒。精细 6 步采样 144.28 秒，复用图文编码后全流程 163.64 秒。精细版改变了船形和水纹，不能据此判断所有镜头画质都会提高。20 步模式尚未做完整视频实测。
