@@ -1,6 +1,6 @@
 # H3-LowVRAM
 
-**在 8 GB 显存、16 GB 内存的 Windows 笔记本上用 MiniMax H3 生成 768p 短片。**
+**8 GB 显存、16 GB 内存的 Windows 笔记本已用 MiniMax H3 实测生成 768p 和横屏 1080p 视频。**
 
 [English](README.en.md) · [运行记录](BENCHMARK.md) · [下载 AI 生成的样片](examples/leaf.mp4) · [代码许可](LICENSE)
 
@@ -97,6 +97,8 @@ py -3.13 -m venv "$Comfy\.venv"
 快速模式依赖支持 SOL 的显卡、ComfyUI 和 comfy-kitchen。精细和原版模式是可选实验，步数增加不保证特定镜头更好。单独指定 `--crf 10` 至 `--crf 23` 可调 H.264 压缩，数值越低一般文件越大。降低压缩不会补出生成时缺失的纹理。
 
 ### 两种 1080p 路径
+
+中文首尾双图、124 帧、24 fps 的 1080p 标准模式全流程用时 1 小时 8 分 26 秒。已有 768p 潜变量时，放大导出额外用时约 73 秒。横屏已实测，竖屏已验证导出滤镜，尚未跑完整模型。[完整记录](BENCHMARK.md)
 
 ```powershell
 # 高分辨率直接生成。初次验证可将 124 换成 22

@@ -15,6 +15,40 @@
 
 [AI-generated video](examples/leaf.mp4) · [Contact sheet](examples/frames.jpg)
 
+## Chinese prompt test / 中文首尾帧测试
+
+使用 [同一中文提示词](examples/leaf-zh.txt)、[首帧](examples/first.png)、[尾帧](examples/last.png)、种子 31 和 124 帧。所有时间以秒计。旧版取自 `233098e`，新版取自 `c85a229`。日志中各阶段耗时含对应子进程启动和文件校验。重复任务的合计为阶段求和，整个调度器计时为 0.40 秒。
+
+| 任务 | 图文编码 | 关键帧 | 采样 | 解码导出 | 阶段合计 |
+|---|---:|---:|---:|---:|---:|
+| 旧版标准 768p，冷启动 | 63.48 | 19.58 | 996.79 | 104.79 | 1184.64 |
+| 快速 768p，前两项命中缓存 | 0.10 | 0.02 | 819.97 | 74.71 | 894.80 |
+| 完全相同的快速任务，四项复用 | 0.07 | 0.01 | 0.05 | 0.13 | 0.26 |
+
+实测采样阶段耗时减少 17.7%。对照组中途出现 GPU 降频，且两次缓存状态不同，不能把总耗时差异全部归因于算法。这里的快速模式保留首步和首尾各两层的完整注意力，其余满足条件时调用 SOL。相比标准采样，叶片角度和涟漪细节有变化。标准模式仍为默认值。
+
+`inspect_run.py` 在 320 像素长边下比较 RGB。标准与快速各 124 帧，均未检测到相邻重复帧。两次的首帧平均绝对误差分别为 6.986、6.969，尾帧为 6.996、7.086，单位是 0 到 255 的色值。该指标只用于同素材的端点检查，不能评价运动自然度。
+
+```powershell
+& $Py run.py --comfy $Comfy --models $Models --profile fast --seed 31 --first-frame examples/first.png --last-frame examples/last.png --prompt-file examples/leaf-zh.txt --size 1344x768x124 --out runs/fast768
+& $Py inspect_run.py runs/fast768 --first-frame examples/first.png --last-frame examples/last.png
+```
+
+The 17.7% figure concerns sampling only. Power throttling changed during the reference run. The fast run reused both input stages. SOL can change the image. The repeat produced the same SHA-256 (`13e9d756f80e28022ede1604b6a88b4ed1cb9313401050201315da85703e11cd`) by reusing the completed video.
+
+## 1080p / Full HD results
+
+下表使用相同首尾帧、中文提示词、种子 31、124 帧、24 fps 和 CRF 13。直接生成使用 1920×1088 画布，再从上下各裁去 4 像素。放大版先以 1344×768 采样。所有耗时单位为秒。
+
+| 路径 | 图文编码 | 关键帧 | 采样 | 解码导出 | 总耗时 |
+|---|---:|---:|---:|---:|---:|
+| 768p 快速成片重新导出，前三项已缓存 | 0.07 | 0.00 | 0.03 | 72.48 | 72.75 |
+| 1080p 标准模式，全部重算 | 131.65 | 32.17 | 3807.84 | 133.85 | 4105.65 |
+
+标准模式成片经 FFprobe 及完整解码核验，H.264 / yuv420p，1920×1080，124 帧，5.166667 秒，未检出重复相邻帧。PyTorch 采样峰值分配 6458 MiB，显卡还需要驱动和其他应用的显存。这个数字不能直接用作最低显存。首尾帧误差为 5.563 和 5.893。成片 SHA-256 为 `8ba6f65afc130d36fd5c2e2581357e562253e8aa85b945660884817b0c434952`。放大版使用不同的采样模式，画面差异包含采样算法的影响。
+
+Standard full HD sampling succeeded on the 8 GB test machine. The 1920×1088 canvas was center-cropped to 1920×1080. The 72.75 s export used an existing 768p latent and excludes its original generation cost. Both outputs passed a full 124-frame decode. Portrait full HD has only been checked at the export-filter level.
+
 ## Development measurements / 开发阶段记录
 
 | Experiment | Sampling process | Decode process | Notes |
