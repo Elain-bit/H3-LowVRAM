@@ -57,13 +57,19 @@ def video_filters(size, upscale=False):
 
 def render_flags(options):
     """Validate optional Web UI/MCP controls before scheduling a job."""
+    if options.get("recover_run"):
+        return [] if options.get("cache_frames", True) else ["--no-frame-cache"]
     profile = options.get("profile", "standard")
     if profile not in RECIPES:
         raise ValueError("不支持的画质模式")
-    flags = ["--profile", profile]
+    flags = [] if options.get("from_run") else ["--profile", profile]
     if options.get("upscale", False):
         export_size((int(options.get("width", 1344)), int(options.get("height", 768)), 124), True)
         flags.append("--upscale")
+    elif options.get("from_run"):
+        flags.append("--no-upscale")
+    if not options.get("cache_frames", True):
+        flags.append("--no-frame-cache")
     if options.get("crf") is not None:
         crf = int(options["crf"])
         if not 10 <= crf <= 23:

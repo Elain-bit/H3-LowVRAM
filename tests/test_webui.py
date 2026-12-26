@@ -78,6 +78,21 @@ class WebUITests(unittest.TestCase):
         self.assertEqual(hist[0]["mode"], "单首图")
         self.assertEqual(hist[0]["seconds"], 31.2)
 
+    def test_pause_requires_current_sampling_job(self):
+        folder = self.runs / "resumable"
+        folder.mkdir()
+        (folder / "recovery.json").write_text("{}")
+        marker = folder / webui.h3_run.PAUSE_REQUEST
+        self.manager.state.update(status="running", run_name="resumable", stage="encode")
+        self.assertEqual(self.request("POST", "/api/pause/resumable")[0], 409)
+        self.manager._append_log("Running sample")
+        self.assertEqual(self.request("POST", "/api/pause/other")[0], 409)
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.request("POST", "/api/pause/resumable")[0], 200)
+        self.assertTrue(marker.is_file())
+        self.assertTrue(self.manager.snapshot()["pause_pending"])
+        self.assertEqual(self.request("POST", "/api/pause/resumable")[0], 409)
+
     def test_video_range_and_traversal_block(self):
         status, _, body = self.request("GET", "/api/video/demo_run", headers={"Range": "bytes=2-5"})
         self.assertEqual(status, 206)

@@ -121,17 +121,7 @@ class MCPJobRunner:
         if not text:
             return
         with self.lock:
-            m = h3_web.TQDM_RE.search(text)
-            if m:
-                self.state["sample_progress"] = {
-                    "percent": int(m.group(1)),
-                    "step": int(m.group(2)),
-                    "total": int(m.group(3)),
-                }
-                if self.state["logs"] and "%|" in self.state["logs"][-1]:
-                    self.state["logs"][-1] = text
-                else:
-                    self.state["logs"].append(text)
+            if h3_web.update_sample_progress(self.state, text):
                 return
             self.state["logs"].append(text)
             if len(self.state["logs"]) > 200:
@@ -180,7 +170,9 @@ class MCPJobRunner:
 
         if not self.comfy or not self.models:
             raise ValueError("ComfyUI or models directory is not configured")
-        comfy, models = h3_web.validate_paths(self.comfy, self.models)
+        args, source = h3_web.resolve_export(self.runs_dir, args)
+        recover = bool(args.get("recover_run"))
+        comfy, models = h3_web.validate_paths(self.comfy, self.models, decode_only=bool(source) and not recover)
 
         width = int(args.get("width", 1344))
         height = int(args.get("height", 768))
@@ -232,7 +224,9 @@ class MCPJobRunner:
 
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         req_name = (args.get("out_name") or "").strip()
-        if req_name:
+        if recover:
+            run_name, out_dir = source.name, source
+        elif req_name:
             if not h3_web.SAFE_NAME_RE.match(req_name):
                 raise ValueError("out_name may only contain letters, digits, dot, underscore, hyphen")
             run_name = req_name
@@ -253,12 +247,15 @@ class MCPJobRunner:
             "--comfy", str(comfy),
             "--models", str(models),
             "--out", str(out_dir),
-            "--size", size_str,
-            "--seed", str(seed),
-            "--prompt", prompt,
-            "--encode-device", encode_device,
             *flags,
         ]
+        if recover:
+            cmd.extend(["--recover-run", str(source)])
+        elif source:
+            cmd.extend(["--from-run", str(source)])
+        else:
+            cmd.extend(["--size", size_str, "--seed", str(seed), "--prompt", prompt,
+                        "--encode-device", encode_device])
         if not use_cache:
             cmd.append("--no-cache")
         if first_path:
@@ -267,6 +264,8 @@ class MCPJobRunner:
             cmd.extend(["--last-frame", str(last_path)])
 
         stages = ["encode", "keyframes", "sample", "decode"] if first_path else ["encode", "sample", "decode"]
+        if source:
+            stages = ["sample", "decode"]
         self.done_event.clear()
         with self.lock:
             self.state = {
@@ -387,6 +386,11 @@ class MCPJobRunner:
                 "video_path": str((self.runs_dir / it["name"] / "video.mp4").resolve()),
                 "mode": it["mode"],
                 "size": it["size"],
+                "delivery": it["delivery"],
+                "profile": it["profile"],
+                "can_export": it["can_export"],
+                "crf": it["crf"],
+                "upscale": it["upscale"],
                 "seed": it["seed"],
                 "prompt": it["prompt"],
                 "seconds": it["seconds"],
@@ -441,6 +445,9 @@ TOOLS = [
                 "seed": {"type": "integer", "description": "Random uint64 seed.", "default": 31},
                 "encode_device": {"type": "string", "enum": ["gpu", "cpu"], "description": "Text/vision encoder device. Default 'gpu' (~11x faster).", "default": "gpu"},
                 "use_cache": {"type": "boolean", "description": "Reuse matching stages including MP4. Change seed for variations.", "default": True},
+                "cache_frames": {"type": "boolean", "description": "Keep up to 1 GiB of recent raw frames for lossless re-export.", "default": True},
+                "from_run": {"type": "string", "description": "Name of a local run to re-export. Omit all input, size, seed and profile fields. Only export options can change."},
+                "recover_run": {"type": "string", "description": "Resume an interrupted run in place by name from h3_list_videos. Do not supply generation or export parameters."},
                 "out_name": {"type": "string", "description": "Optional safe folder name under runs/ (auto-generated if omitted)."},
                 "wait_seconds": {"type": "number", "description": "Optional seconds (0..300) to wait before returning initial status. Default 0 (return immediately).", "default": 0},
             },
@@ -529,7 +536,8 @@ class MCPServer:
             elif name == "h3_cancel_job":
                 data = self.runner.cancel()
             elif name == "h3_list_videos":
-                data = {"videos": self.runner.list_videos(args.get("limit", 20))}
+                data = {"videos": self.runner.list_videos(args.get("limit", 20)),
+                        "interrupted": h3_web.interrupted_runs(self.runner.runs_dir)}
             else:
                 return self._error(req_id, -32602, f"Unknown tool: {name}")
             return self._result(req_id, {

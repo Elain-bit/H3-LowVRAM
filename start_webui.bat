@@ -5,7 +5,7 @@ cd /d "%~dp0"
 set "PY_EXE="
 set "PY_ARG="
 if exist "webui.local.json" (
-  for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "$c = (Get-Content -Raw 'webui.local.json' | ConvertFrom-Json).comfy; if ($c) { Join-Path $c '.venv\Scripts\python.exe' }"`) do (
+  for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "$c = (Get-Content -Raw -Encoding UTF8 'webui.local.json' | ConvertFrom-Json).comfy; if ($c) { Join-Path $c '.venv\Scripts\python.exe' }"`) do (
     if exist "%%I" set "PY_EXE=%%I"
   )
 )

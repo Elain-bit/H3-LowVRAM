@@ -69,9 +69,23 @@ Use `--profile fast` only on a compatible GPU with SOL support in ComfyUI and co
 
 The 8 GB laptop completed a 124-frame landscape full HD render with two reference images and a Chinese prompt in 68 min 26 s. Portrait output filters were tested separately. For experimental full HD, use `--size 1920x1080x124` or `--size 1080x1920x124`. The model samples on a 32-pixel grid with a short side of 1088. FFmpeg crops four pixels off both edges of that axis. Long sequences use head-wise attention and tiled MLP rows for lower peak memory. For a separate Lanczos upscale, use `--size 1344x768x124 --upscale` or the portrait equivalent. See [ComfyUI guidance on H3 resolution](https://docs.comfy.org/tutorials/video/minimax/minimax-h3) and [test notes](BENCHMARK.md).
 
-Stage caching is enabled in `.cache/` by default. Set `--cache-dir` or use `--no-cache` to bypass reuse. Repeated jobs may hit all stages including the MP4. Changing just the seed resamples, and changing just CRF or upscale only runs decode/export. The sample and decode caches are bounded to about 1 GiB each. Hashes are checked on read. Keep all cached features, videos, local settings and `runs/.ui_uploads/` private. After changing model files or local ComfyUI code, verify the weights and use a fresh cache. Run `inspect_run.py runs/leaf` to audit a completed job locally.
+Stage caching is enabled in `.cache/` by default. Set `--cache-dir` or use `--no-cache` to bypass reuse. Repeated jobs may hit all stages including the MP4. Changing just the seed resamples. Changing CRF or upscale can reuse the RGB frames straight from the VAE. The latent, RGB and MP4 caches each retain up to approximately 1 GiB. Use `--no-frame-cache` to skip raw frames. The frame cache requires 2 GiB of free space beyond the size of the new file. Hashes are checked on read. Keep all cached features, videos, local settings and `runs/.ui_uploads/` private. After changing model files or local ComfyUI code, verify the weights and use a fresh cache. Run `inspect_run.py runs/leaf` to audit a completed job locally.
 
-To recover from an interruption, repeat the same command with `--resume`. The supervisor checks the job configuration and recorded hashes, then restarts at the first incomplete stage. Sampling restarts from step one if interrupted. Use a new directory after software changes. Only load trusted checkpoints and your own run directories.
+### Pause, recover and re-export
+
+In the Web UI, choose 本步完成后暂停 during sampling. Wait for 已暂停 before closing the terminal. Choose 继续生成 in the history to finish the interrupted take. Remaining batch takes need a new request. Immediate cancellation drops the unfinished step.
+
+The sampler saves model predictions and SOL statistics inside `.h3-steps/`. It rebuilds its numerical history using the original noise and replays matching evaluations until the first missing, corrupt or stale entry. The supervisor removes these temporary tensors once the final latent and its record are committed. Use `--no-step-cache` to disable saving and replay. The `--no-cache` flag affects cross-job caching only.
+
+```powershell
+# Pause after a newly computed second step (exit code 75), then resume
+& $Py run.py --comfy $Comfy --models $Models --size 1344x768x39 --out runs/park --pause-after-step 2
+& $Py run.py --comfy $Comfy --models $Models --recover-run runs/park
+# Export a new copy from the completed job
+& $Py run.py --comfy $Comfy --models $Models --from-run runs/park --upscale --crf 13 --out runs/park_hd
+```
+
+Recovery uses the internal feature files once `recovery.json` exists. For interruptions during encoding, repeat the original command with `--resume` and identical input files. Re-export needs the original `job.json`, `sample.json` and `latent.pt`. It uses decoded RGB when available and falls back to the VAE. The original MP4 is untouched. The MCP tool also accepts `from_run` or `recover_run` with a local name from `h3_list_videos`. Use a new directory after software changes. Only load trusted checkpoints and your own run directories.
 
 ## Image to video
 

@@ -50,6 +50,7 @@
     background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
   }
   .status-pill.running { color: var(--accent); border-color: rgba(56,189,248,.5); }
+  .status-pill.paused { color: var(--accent); }
   .status-pill.done { color: var(--accent2); border-color: rgba(34,197,94,.5); }
   .status-pill.error { color: var(--danger); border-color: rgba(239,68,68,.5); }
 
@@ -139,7 +140,8 @@
   }
   .checkbox-row input { width: auto; }
 
-  .actions { display: flex; gap: 10px; margin-top: 16px; }
+  .actions { display: flex; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
+  #pauseBtn[hidden], #startBtn[hidden] { display:none; }
   .btn-primary {
     flex: 1; background: linear-gradient(135deg, #0ea5e9, #2563eb);
     color: #fff; border: none; border-radius: 10px; padding: 12px 16px;
@@ -257,6 +259,26 @@
     .row2 { grid-template-columns: 1fr; gap: 0; }
     .row3 { grid-template-columns: 1fr 1fr 1.6fr; gap: 6px; }
   }
+  dialog.export {
+    width: min(440px, calc(100vw - 28px)); color: var(--text); padding: 24px;
+    border: 1px solid var(--border); border-radius: 16px; background: var(--panel);
+    box-shadow: 0 18px 80px #0008;
+  }
+  dialog.export::backdrop { background: #050911bb; backdrop-filter: blur(5px); }
+  .export h2 { font-size: 19px; margin: 0 0 6px; }
+  .export .export-buttons { display: flex; gap: 12px; margin-top: 20px; }
+  .export .chip { padding: 10px 16px; }
+  .export p { overflow-wrap: anywhere; }
+  .export input[type=range] { width: 100%; accent-color: var(--accent); }
+  .export output { color: var(--accent); font-weight: 700; }
+  .export #exportError { color: var(--danger); }
+  .export-btn { margin: 8px 0 0 6px; }
+  .chip:disabled { opacity: .5; cursor: not-allowed; }
+  .unfinished {
+    background: var(--panel2); padding: 12px; margin: 0 0 12px; border-radius: 10px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .unfinished span { font-size: 13px; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
@@ -381,6 +403,10 @@
 
     <details>
       <summary>导出质量与本机路径</summary>
+      <label class="checkbox-row">
+        <input id="cacheFrames" type="checkbox" checked>
+        <span>缓存最近的原始帧，加快重新导出（本机最多 1 GiB）</span>
+      </label>
       <label class="field" for="crf">H.264 压缩程度（CRF 越低文件越大）</label>
       <select id="crf">
         <option value="">跟随采样模式</option><option value="10">10 · 极低压缩</option>
@@ -395,7 +421,8 @@
     <div id="errBox" class="err-box"></div>
     <div class="actions">
       <button id="startBtn" type="button" class="btn-primary" onclick="startJob()">开始生成视频</button>
-      <button id="stopBtn" type="button" class="btn-danger" onclick="stopJob()">停止任务</button>
+      <button id="pauseBtn" type="button" class="btn-primary" hidden onclick="pauseJob()">本步完成后暂停</button>
+      <button id="stopBtn" type="button" class="btn-danger" onclick="stopJob()">立即停止</button>
     </div>
     <p class="hint">只使用本机显卡，每次运行一版。输入图会按画幅居中裁切。保持电源接通，避免同时运行其他占用显存的程序。</p>
   </section>
@@ -430,10 +457,28 @@
 
     <div class="card">
       <h2>4. 历史成片（runs/） <button type="button" class="chip" style="float:right;margin-top:-4px;" onclick="loadHistory()">刷新</button></h2>
+      <div id="interruptedGrid" aria-live="polite"></div>
       <div id="historyGrid" class="history-grid"></div>
     </div>
   </section>
 </main>
+<dialog class="export" id="exportDialog" aria-labelledby="exportTitle">
+  <form id="exportForm">
+    <h2 id="exportTitle">重新导出</h2>
+    <p class="hint" id="exportSource"></p>
+    <p>沿用已经生成的画面和动作，另存一份视频。</p>
+    <label for="exportSize" class="field">导出尺寸</label>
+    <select id="exportSize"></select>
+    <label for="exportCrf" class="field">压缩程度 · CRF <output id="exportLevel" for="exportCrf"></output></label>
+    <input id="exportCrf" type="range" min="10" max="23" step="1" value="16">
+    <p class="hint">数值越小压缩越少。优先使用原始帧，缓存缺失时仅重新解码，无需上传图片。</p>
+    <p id="exportError" role="alert"></p>
+    <div class="export-buttons">
+      <button type="button" class="chip" id="closeExport">取消</button>
+      <button type="submit" class="btn-primary" id="exportSubmit">导出副本</button>
+    </div>
+  </form>
+</dialog>
 
 <script>
 function isFullHD(w,h) {
@@ -487,6 +532,47 @@ document.getElementById("textFile").addEventListener("change", async e => {
   } catch (_) { showError("请使用 64 KB 以内的 UTF-8 文本文件。"); }
 });
 const state = { firstData: "", lastData: "", lastDoneRun: null };
+
+const byId = id => document.getElementById(id);
+byId("useCache").addEventListener("change", () => {
+  byId("cacheFrames").disabled = !byId("useCache").checked;
+});
+byId("closeExport").addEventListener("click", () => byId("exportDialog").close());
+byId("exportCrf").addEventListener("input", () => {
+  byId("exportLevel").value = byId("exportCrf").value;
+});
+function openExport(it) {
+  const [w,h,n] = it.size;
+  const select = byId("exportSize");
+  select.replaceChildren(new Option(w+" × "+h+" · 采样原尺寸","original"));
+  if ((w===1344 && h===768) || (w===768 && h===1344)) {
+    select.add(new Option((w>h?"1920 × 1080":"1080 × 1920")+" · 等比放大","upscale"));
+  }
+  select.value = it.upscale ? "upscale" : "original";
+  byId("exportSource").textContent = it.name+" · "+it.recipe+" · "+n+" 帧";
+  byId("exportCrf").value = it.crf;
+  byId("exportLevel").value = byId("exportCrf").value;
+  byId("exportError").textContent = "";
+  byId("exportDialog").dataset.run = it.name;
+  byId("exportDialog").showModal();
+}
+byId("exportForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const dialog = byId("exportDialog");
+  byId("exportSubmit").disabled = true;
+  try {
+    const ok = await submitJob({
+      from_run: dialog.dataset.run, upscale: byId("exportSize").value === "upscale",
+      crf: Number(byId("exportCrf").value),
+    }, true);
+    if (ok) {
+      dialog.close();
+      byId("stageCards").scrollIntoView({block:"center",behavior:"smooth"});
+    }
+  } finally {
+    byId("exportSubmit").disabled = false;
+  }
+});
 
 function showError(msg) {
   const el = document.getElementById("errBox");
@@ -602,8 +688,6 @@ async function startJob() {
     return;
   }
   const payload = {
-    comfy: document.getElementById("comfyPath").value.trim(),
-    models: document.getElementById("modelsPath").value.trim(),
     width: w, height: h, frames: n,
     seed: document.getElementById("seed").value || "31",
     takes: Number(document.getElementById("takes").value),
@@ -612,10 +696,17 @@ async function startJob() {
     crf: document.getElementById("crf").value || null,
     prompt: document.getElementById("prompt").value,
     encode_device: document.getElementById("encodeDevice").value,
-    use_cache: document.getElementById("useCache").checked,
     first_frame: state.firstData,
     last_frame: state.lastData,
   };
+  return submitJob(payload, false);
+}
+
+async function submitJob(payload, reexport) {
+  payload.comfy = byId("comfyPath").value.trim();
+  payload.models = byId("modelsPath").value.trim();
+  payload.use_cache = byId("useCache").checked;
+  payload.cache_frames = byId("cacheFrames").checked;
   document.getElementById("startBtn").disabled = true;
   try {
     const res = await fetch("/api/start", {
@@ -624,20 +715,31 @@ async function startJob() {
       body: JSON.stringify(payload),
     });
     const data = await res.json();
-    if (!res.ok) {
-      showError(data.error || "启动失败");
-      document.getElementById("startBtn").disabled = false;
-      return;
-    }
-    pollStatus();
+    if (!res.ok) throw Error(data.error || "启动失败");
+    showError("");
+    await pollStatus();
+    return true;
   } catch (e) {
-    showError("请求失败：" + e.message);
+    if (reexport) byId("exportError").textContent = e.message;
+    else showError(e.message);
     document.getElementById("startBtn").disabled = false;
   }
 }
 
+async function pauseJob() {
+  const button = byId("pauseBtn");
+  button.disabled = true;
+  try {
+    const response = await fetch("/api/pause/" + encodeURIComponent(button.dataset.run), {method:"POST"});
+    if (!response.ok) showError("未提交暂停请求。请检查当前任务是否还在采样。");
+  } catch (_) {
+    showError("暂停请求发送失败，请确认本地服务仍在运行。");
+  }
+  await pollStatus();
+}
+
 async function stopJob() {
-  if (!confirm("确认强制停止当前正在生成的任务？")) return;
+  if (!confirm("立即停止会丢失当前未完成的步骤，已保存的断点仍可使用。确认停止吗？")) return;
   await fetch("/api/cancel", { method: "POST" });
   pollStatus();
 }
@@ -648,15 +750,25 @@ async function openRunsFolder() {
 
 function fmtSec(s) {
   if (s == null) return "";
-  const m = Math.floor(s / 60);
-  const r = Math.round(s % 60);
+  const m = Math.floor(Math.round(s) / 60);
+  const r = Math.round(s) % 60;
   return m > 0 ? `${m}分${r}秒` : `${s.toFixed(1)}秒`;
 }
 
 function renderStatus(d) {
+  const wasRunning = state.running;
+  state.running = d.status === "running";
+  document.querySelectorAll(".export-btn,.resume-btn").forEach(b => b.disabled = state.running);
+  if (wasRunning && !state.running && d.status !== "done") loadInterrupted();
   const pill = document.getElementById("topStatus");
   const startBtn = document.getElementById("startBtn");
   const stopBtn = document.getElementById("stopBtn");
+  const pauseBtn = byId("pauseBtn");
+  pauseBtn.hidden = !(state.running && d.stage === "sample" && d.sample_progress);
+  pauseBtn.disabled = !!d.pause_pending;
+  pauseBtn.dataset.run = d.run_name || "";
+  pauseBtn.textContent = d.pause_pending ? "保存本步后暂停…" : "本步完成后暂停";
+  startBtn.hidden = !pauseBtn.hidden;
   pill.className = "status-pill " + d.status;
   if (d.status === "running") {
     pill.textContent = "生成中 · " + (d.stage_label || "") + (d.takes > 1 ? " · 第 " + d.take + "/" + d.takes + " 版" : "");
@@ -671,6 +783,10 @@ function renderStatus(d) {
     startBtn.disabled = false;
     stopBtn.classList.remove("show");
     showError(d.error || "执行失败");
+  } else if (d.status === "paused") {
+    pill.textContent = "已暂停 · 在历史记录中继续";
+    startBtn.disabled = false;
+    stopBtn.classList.remove("show");
   } else if (d.status === "cancelled") {
     pill.textContent = "已停止";
     startBtn.disabled = false;
@@ -693,10 +809,11 @@ function renderStatus(d) {
       card.classList.add("done");
       const info = d.completed_stages[st];
       val.textContent = info.cached ? "已复用" : (info.seconds != null ? info.seconds + "s" : "完成");
-    } else if (d.status === "running" && d.stage === st) {
+    } else if (["running","paused"].includes(d.status) && d.stage === st) {
       card.classList.add("active");
       if (st === "sample" && d.sample_progress) {
-        val.textContent = `步 ${d.sample_progress.step}/${d.sample_progress.total} (${d.sample_progress.percent}%)`;
+        const p = d.sample_progress;
+        val.textContent = p.step ? `第 ${p.step}/${p.total} 步` + (p.block ? ` · ${p.block}/${p.blocks} 层` : ` · ${p.percent}%`) : "模型加载中";
       } else {
         val.textContent = "运行中...";
       }
@@ -709,7 +826,7 @@ function renderStatus(d) {
 
   if (d.status === "done") {
     pct = 100;
-  } else if (d.status === "running") {
+  } else if (["running","paused"].includes(d.status)) {
     const comp = d.completed_stages || {};
     if (comp.decode) pct = 100;
     else if (d.stage === "decode") pct = 92;
@@ -747,7 +864,35 @@ async function pollStatus() {
   } catch (_) {}
 }
 
+async function loadInterrupted() {
+  const res = await fetch("/api/interrupted");
+  if (!res.ok) return;
+  const items = await res.json();
+  const grid = byId("interruptedGrid");
+  grid.replaceChildren();
+  for (const item of items) {
+    const row = document.createElement("div");
+    row.className = "unfinished";
+    const label = document.createElement("span");
+    label.textContent = item.name+" · "+item.recipe+" · "+
+      (item.sampled ? "待解码" : "已保存 "+item.saved+"/"+item.total+" 步");
+    const button = document.createElement("button");
+    button.className = "chip resume-btn";
+    button.type = "button";
+    button.disabled = !!state.running;
+    button.textContent = "继续生成";
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      const ok = await submitJob({recover_run:item.name}, false);
+      if (ok) byId("stageCards").scrollIntoView({block:"center",behavior:"smooth"});
+      else button.disabled = false;
+    });
+    row.append(label, button);
+    grid.appendChild(row);
+  }
+}
 async function loadHistory() {
+  loadInterrupted().catch(() => {});
   try {
     const res = await fetch("/api/history");
     const items = await res.json();
@@ -769,7 +914,10 @@ async function loadHistory() {
         <div class="h-prompt"></div>
         <button type="button" class="chip" style="margin-top:8px">复用参数</button>
       `;
-      const tag = [sz, it.upscale ? "放大" : "", it.recipe, sec].filter(Boolean).join(" · ");
+      const reused = it.stages?.sample?.steps_reused;
+      const note = it.stages?.decode?.cached ? "复用成片" : it.stages?.decode?.reused_frames ? "复用原始帧" :
+        it.export_only ? "重新导出" : reused ? "已恢复 "+reused+" 步" : it.stages?.sample?.cached ? "复用采样" : "";
+      const tag = [sz, it.upscale ? "放大" : "", it.recipe, "CRF "+it.crf, note, reused ? "阶段合计 "+sec : sec].filter(Boolean).join(" · ");
       div.querySelector(".h-name").textContent = it.name;
       div.querySelector(".h-mode").textContent = it.mode;
       div.querySelector(".h-meta").textContent = tag;
@@ -795,6 +943,15 @@ async function loadHistory() {
         else showError("");
         el("prompt").focus();
       });
+      if (it.can_export && it.size && it.size.length === 3) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "chip export-btn";
+        button.disabled = !!state.running;
+        button.textContent = "重新导出";
+        button.addEventListener("click", e => { e.stopPropagation(); openExport(it); });
+        div.appendChild(button);
+      }
       grid.appendChild(div);
     });
   } catch (_) {}

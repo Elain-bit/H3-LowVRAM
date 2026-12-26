@@ -11,7 +11,8 @@ import sys
 import time
 
 import safetensors
-from render_options import RECIPES, canvas, video_filters
+from render_options import RECIPES, canvas
+from video_export import ffmpeg_args, frame_sink
 
 sys.path.insert(0, os.getcwd())
 stage, output, model_dir = sys.argv[1:4]
@@ -24,6 +25,7 @@ recipe = RECIPES[job.get("profile", "standard")]
 paths = {key: (models / value["path"]).resolve() for key, value in job["weights"].items()}
 original_open = safetensors.safe_open
 BLOCK_RANGES = {}
+STAGE_METRICS = {}
 
 
 class _MemoryRange(ct.Structure):
@@ -227,6 +229,7 @@ def encode():
 
 def sample():
     from h3_memory import prepare_model
+    from step_state import StepState
     from comfy_extras import nodes_custom_sampler as cs, nodes_minimax_h3 as h3
     cond = torch.load(out / "conditioning.pt", map_location="cpu", weights_only=True)
     if job.get("images"):
@@ -237,7 +240,10 @@ def sample():
     model = nodes.UNETLoader().load_unet(paths["diffusion_models"].name, "default")[0]
     if recipe.lora:
         model = nodes.LoraLoaderModelOnly().load_lora_model_only(model, paths["loras"].name, recipe.lora)[0]
-    model = prepare_model(model, recipe, width, height, count)
+    state = StepState(out, os.environ.get("H3_STEP_KEY"), recipe.steps,
+                      resume=os.environ.get("H3_RESUME") == "1",
+                      pause_after=int(os.environ.get("H3_PAUSE_AFTER", "0")))
+    model = prepare_model(model, recipe, width, height, count, state)
     pool = None
     try:
         if hasattr(model.model.diffusion_model, "blocks"):
@@ -246,6 +252,7 @@ def sample():
         sigmas = cs.BasicScheduler.execute(model, "simple", recipe.steps, 1.0)[0]
         noise = cs.RandomNoise.execute(job["seed"])[0]
         sampler = cs.KSamplerSelect.execute("res_multistep")[0]
+        state.install(sampler, model.model.diffusion_model.blocks)
         result = cs.SamplerCustomAdvanced.execute(noise, guide, sampler, sigmas, latent)[0]
     finally:
         if pool is not None:
@@ -254,6 +261,7 @@ def sample():
     if not torch.isfinite(video).all():
         raise ValueError("Non-finite latent")
     save_tensor(video, "latent.pt")
+    STAGE_METRICS.update(state.metrics())
 
 
 def decode():
@@ -263,19 +271,15 @@ def decode():
     if tuple(frames.shape) != (count, height, width, 3):
         raise ValueError(f"Unexpected frame shape: {frames.shape}")
     tmp = out / "pending.mp4"
-    cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-           "-s", f"{width}x{height}", "-framerate", "24", "-i", "pipe:0"]
-    filters = video_filters(job["size"], job.get("upscale", False))
-    if filters:
-        cmd.extend(["-vf", filters])
-    cmd.extend(["-an", "-c:v", "libx264", "-crf", str(job.get("crf", recipe.crf)),
-                "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(tmp)])
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE) as process:
+    with frame_sink(os.environ.get("H3_FRAME_SPOOL")) as cache_frame, \
+            subprocess.Popen(ffmpeg_args(job, tmp), stdin=subprocess.PIPE) as process:
         for frame in frames:
             if not torch.isfinite(frame).all():
                 raise ValueError("Non-finite pixels")
             rgb = (frame.clamp(0, 1) * 255).byte().cpu().contiguous().numpy()
-            process.stdin.write(memoryview(rgb).cast("B"))
+            pixels = memoryview(rgb).cast("B")
+            process.stdin.write(pixels)
+            cache_frame(pixels)
         process.stdin.close()
         if process.wait():
             raise RuntimeError("FFmpeg encoding failed")
@@ -286,4 +290,7 @@ with torch.inference_mode():
     started = time.monotonic()
     {"encode": encode, "keyframes": keyframes, "sample": sample, "decode": decode}[stage]()
     peak = torch.cuda.max_memory_allocated() / 2**20 if torch.cuda.is_initialized() else 0
-    print(f"H3 metrics {stage} elapsed={time.monotonic()-started:.2f}s peak_torch={peak:.0f} MiB", flush=True)
+    elapsed = round(time.monotonic() - started, 2)
+    metrics = {"worker_seconds": elapsed, "torch_peak_mib": round(peak), **STAGE_METRICS}
+    (out / f"{stage}.metrics.json").write_text(json.dumps(metrics), encoding="utf8")
+    print(f"H3 metrics {stage} elapsed={elapsed:.2f}s peak_torch={peak:.0f} MiB", flush=True)

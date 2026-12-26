@@ -67,6 +67,19 @@ These earlier runs reused cached text conditioning. They exclude prompt encoding
 
 ## Verification / 如何核验
 
+在本地用两份相同成片尺寸和帧数的任务进行对照。工具会按顺序读取原始分辨率下的解码帧，不需要再加载模型。
+
+```powershell
+& $Py inspect_run.py runs/reference runs/candidate --compare --first-frame examples/first.png --last-frame examples/last.png
+```
+
+- `same_mp4` 比较文件摘要。`different_yuv_frames` 统计解码后任意 Y、U 或 V 像素不同的帧数。
+- `luma_mae` 是全片亮度通道每个像素的平均绝对差，单位为 0–255 色值。亮度逐像素相同时 `luma_psnr_db` 记为 `null`。差值衡量两版有多相似，无法判断哪版更自然。
+- `sampling_time_change_percent` 比较第二份与第一份记录的采样秒数，负数表示耗时缩短。输入、种子、画布或编码设备不匹配，采样命中缓存，或使用了步骤恢复时，不输出该数字。比较前仍需检查两版模式、驱动和功耗状态。
+- `stage_seconds` 为当前各阶段记录之和。暂停前已保存的模型计算单列在 `prior_model_seconds`，不含先前进程启动、被中断的部分步骤和暂停等待时间。`steps_reused` 为恢复步数，`reused` 中的 `frames` 表示从未压缩 RGB 直接导出。
+
+The optional two-run comparison checks every decoded YUV420p frame at full resolution. It reports the number of differing frames, luma MAE and PSNR. A negative sampling time change means the second run was faster. Restored evaluations and cache hits are excluded from that timing comparison. Visual similarity alone cannot establish quality.
+
 Run the 1344x768x124 example in the README with a new output directory. Inspect encode.json, sample.json and decode.json for wall times and hashes. Only compare speed with identical settings. Keep the prompt private if needed.
 
 在空目录复现，检查三个阶段的 JSON 记录。即使同一种子，其他驱动、硬件或编码器版本也可能产生不同字节。可使用以下命令核对样片与本机文件。

@@ -97,7 +97,7 @@ def _tile_attention(attn, rows=4096, heads_per_call=8):
     attn.forward = forward
 
 
-def _sparse(model):
+def _sparse(model, state):
     import torch
     import comfy_kitchen as ck
     from comfy_extras import nodes_sparse_attention as sparse
@@ -114,9 +114,25 @@ def _sparse(model):
             chunks = chunks()
         return sol(chunks, tokens, heads, *args, **kwargs)
 
-    def cached(attn, *args, **kwargs):
+    def cached(attn, x, rope_freqs, transformer_options, patch, block_index):
+        # Our BasicGuider has one positive branch. Its UUIDs may change on restart.
+        # Restore the previous SOL statistics under the current branch's key.
+        key = (block_index, x.shape[0], tuple(transformer_options.get("uuids", ())))
+        if key not in patch.pooled and block_index in state.sparse:
+            previous = state.sparse[block_index]
+            if any(t.shape != (attn.heads, attn.head_dim) for t in previous):
+                raise ValueError("快速模式断点与当前模型不匹配。请关闭步骤断点后重试。")
+            patch.pooled[key] = tuple(t.to(x.device) for t in previous)
         with _reuse_casts(attn.qkv_proj):
-            return original(attn, *args, **kwargs)
+            result = original(attn, x, rope_freqs, transformer_options, patch, block_index)
+        state.sparse_calls += 1
+        if state.saving or block_index in state.sparse:
+            if key not in patch.pooled:
+                state.saving = False
+                print("无法保存当前 SOL 统计信息，后续步骤不再写入断点。", flush=True)
+            else:
+                state.sparse[block_index] = patch.pooled[key]
+        return result
 
     ck.sol_attn_chunked = single_pass
     sparse.h3_sparse_attention = cached
@@ -127,10 +143,10 @@ def _sparse(model):
         sink_conditioning="exact_kv_and_rows", extra_tokens=256, verbose=True)
 
 
-def prepare_model(model, recipe, width, height, count):
+def prepare_model(model, recipe, width, height, count, state):
     if width * height > 1344 * 768 and count >= 56:
         print("H3 wide canvas: split independent heads and MLP rows", flush=True)
         for block in model.model.diffusion_model.blocks:
             _tile_mlp(block.mlp)
             _tile_attention(block.attn)
-    return _sparse(model) if recipe.sparse else model
+    return _sparse(model, state) if recipe.sparse else model

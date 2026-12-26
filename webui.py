@@ -34,6 +34,37 @@ SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 TQDM_RE = re.compile(r"(\d+)%\|.*?\|\s*(\d+)/(\d+)")
 
 
+BLOCK_PROGRESS = re.compile(r"H3 block (\d+)/(\d+) (\d+)/(\d+)")
+
+
+def update_sample_progress(state, text):
+    # tqdm flushes with carriage returns and may share a line with worker output.
+    block = BLOCK_PROGRESS.search(text)
+    if block:
+        step, total, layer, depth = map(int, block.groups())
+        if not (1 <= step <= total and 1 <= layer <= depth):
+            return False
+        percent = ((step - 1) * depth + layer) * 100 // (total * depth)
+        state["sample_progress"] = dict(step=step, total=total, block=layer, blocks=depth,
+                                        percent=percent)
+    else:
+        m = TQDM_RE.search(text)
+        if not m:
+            return False
+        pct, step, total = map(int, m.groups())
+        if state.get("stage") != "sample":
+            return True
+        if pct < (state.get("sample_progress") or {}).get("percent", 0):
+            return True
+        state["sample_progress"] = dict(percent=pct, step=step, total=total)
+    logs = state["logs"]
+    if logs and ("%|" in logs[-1] or "H3 block " in logs[-1]):
+        logs[-1] = text
+    else:
+        logs.append(text)
+    return True
+
+
 def load_local_config():
     if LOCAL_CFG.is_file():
         try:
@@ -51,19 +82,84 @@ def save_local_config(comfy, models):
     tmp.replace(LOCAL_CFG)
 
 
-def validate_paths(comfy_str, models_str):
+def validate_paths(comfy_str, models_str, *, decode_only=False):
     comfy = Path(comfy_str).expanduser().resolve()
     models = Path(models_str).expanduser().resolve()
     if not (comfy / "nodes.py").is_file() or not (comfy / "comfy_extras" / "nodes_minimax_h3.py").is_file():
         raise ValueError("ComfyUI 目录无效（缺少 nodes.py 或 native MiniMax H3 节点）")
     missing = []
-    for item in h3_run.FILES.values():
+    for name, item in h3_run.FILES.items():
+        if decode_only and name != "vae":
+            continue
         p = models / item["path"]
         if not p.is_file() or p.stat().st_size != item["size"]:
             missing.append(item["path"])
     if missing:
         raise ValueError("模型文件缺失或大小不匹配: " + ", ".join(missing))
     return comfy, models
+
+
+def resolve_export(runs_dir, request):
+    """Limit the Web UI and MCP to verified local history, never arbitrary paths."""
+    recover = "recover_run" in request
+    if "from_run" not in request and not recover:
+        return request, None
+    if recover and any(k in request for k in ("from_run", "out_name", "crf", "upscale")):
+        raise ValueError("续跑时不能指定新的导出选项或任务目录")
+    name = request["recover_run" if recover else "from_run"]
+    if not isinstance(name, str) or not SAFE_NAME_RE.fullmatch(name) or name.startswith("."):
+        raise ValueError("请选择历史记录中的任务")
+    source = (runs_dir / name).resolve()
+    if source.parent != runs_dir.resolve() or source.name != name:
+        raise ValueError("历史任务目录无效")
+    if any(k in request for k in ("prompt", "first_frame", "last_frame", "seed", "profile",
+                                  "width", "height", "frames", "takes", "encode_device")):
+        raise ValueError("重新导出时不能改变原来的场景、种子和采样设置")
+    if recover:
+        if (source / "video.mp4").exists():
+            raise ValueError("任务已有成片，可选择重新导出")
+        cfg = h3_run.recovery_source(source)
+    else:
+        cfg, _ = h3_run.export_source(source)
+    w, h, n = cfg["size"]
+    updated = dict(request, width=w, height=h, frames=n, seed=cfg["seed"],
+                   prompt=cfg["prompt"], profile=cfg.get("profile", "standard"))
+    updated.setdefault("upscale", bool(cfg.get("upscale")))
+    if updated.get("crf") is None:
+        updated["crf"] = cfg.get("crf")
+    return updated, source
+
+
+def interrupted_runs(runs_dir, limit=20):
+    """Read tiny sidecars only. The supervisor checks the actual tensors on resume."""
+    if not runs_dir.is_dir():
+        return []
+    items = []
+    for folder in runs_dir.iterdir():
+        if not SAFE_NAME_RE.fullmatch(folder.name) or folder.name.startswith("."):
+            continue
+        manifest = folder / "recovery.json"
+        if (not manifest.is_file() or (folder / "video.mp4").exists()
+                or folder.resolve().parent != runs_dir.resolve()):
+            continue
+        try:
+            cfg = json.loads((folder / "job.json").read_text(encoding="utf8"))
+            key = json.loads(manifest.read_text(encoding="utf8"))["key"]
+            recipe = RECIPES[cfg.get("profile", "standard")]
+            if not re.fullmatch("[0-9a-f]{64}", key):
+                continue
+            ready = all((folder / f).is_file() for f in ("sample.json", "latent.pt"))
+            saved = 0
+            for i in range(1, recipe.steps + 1):
+                stem = folder / ".h3-steps" / f"{key}-{i:02d}"
+                if not stem.with_suffix(".pt").exists() or not stem.with_suffix(".json").exists():
+                    break
+                saved += 1
+            items.append(dict(name=folder.name, size=cfg["size"], recipe=recipe.title, saved=saved,
+                              total=recipe.steps, sampled=ready, mtime=int(manifest.stat().st_mtime)))
+        except (OSError, KeyError, TypeError, ValueError, AttributeError):
+            continue
+    return sorted(items, key=lambda item: item["mtime"], reverse=True)[:limit]
 
 
 def decode_data_url(data_url, dest_stem):
@@ -127,7 +223,11 @@ def scan_history(runs_dir=RUNS_DIR, limit=30):
                     info = json.loads(sf.read_text(encoding="utf8"))
                     sec = float(info.get("seconds", 0.0))
                     total_sec += sec
-                    stages[st] = {"seconds": round(sec, 2), "cached": bool(info.get("cached", False))}
+                    stages[st] = {"seconds": round(sec, 2), "cached": bool(info.get("cached", False)),
+                                  "steps_reused": info.get("steps_reused", 0),
+                                  "prior_model_seconds": info.get("prior_model_seconds", 0),
+                                  "reused_frames": bool(info.get("reused_frames")),
+                                  "torch_peak_mib": info.get("torch_peak_mib")}
                 except (OSError, ValueError, TypeError, AttributeError):
                     pass
         imgs = job.get("images") or []
@@ -140,6 +240,8 @@ def scan_history(runs_dir=RUNS_DIR, limit=30):
         mode = "首尾双图" if len(imgs) >= 2 else ("单首图" if len(imgs) == 1 else "文生视频")
         items.append({
             "name": folder.name,
+            "can_export": all((folder / f).is_file() for f in ("latent.pt", "sample.json", "job.json")),
+            "export_only": bool(job.get("source_latent")),
             "url": f"/api/video/{urllib.parse.quote(folder.name)}",
             "size": job.get("size", []),
             "delivery": delivery,
@@ -199,17 +301,7 @@ class JobManager:
         if not text:
             return
         with self.lock:
-            m = TQDM_RE.search(text)
-            if m:
-                self.state["sample_progress"] = {
-                    "percent": int(m.group(1)),
-                    "step": int(m.group(2)),
-                    "total": int(m.group(3)),
-                }
-                if self.state["logs"] and "%|" in self.state["logs"][-1]:
-                    self.state["logs"][-1] = text
-                else:
-                    self.state["logs"].append(text)
+            if update_sample_progress(self.state, text):
                 return
             self.state["logs"].append(text)
             if len(self.state["logs"]) > 400:
@@ -225,6 +317,8 @@ class JobManager:
                 parts = text.split(None, 3)
                 if len(parts) >= 3 and parts[2] in STAGE_LABELS:
                     self.state["completed_stages"][parts[2]] = {"cached": True}
+            elif text.startswith("Reusing ") and text[8:] in STAGE_LABELS:
+                self.state["completed_stages"][text[8:]] = {"cached": True}
             else:
                 first = text.split(None, 1)[0]
                 if first in STAGE_LABELS and "seconds" in text:
@@ -250,7 +344,9 @@ class JobManager:
         models_str = (payload.get("models") or self.models or "").strip()
         if not comfy_str or not models_str:
             raise ValueError("请先填写有效的 ComfyUI 目录和模型目录")
-        comfy, models = validate_paths(comfy_str, models_str)
+        payload, source = resolve_export(self.runs_dir, payload)
+        recover = bool(payload.get("recover_run"))
+        comfy, models = validate_paths(comfy_str, models_str, decode_only=bool(source) and not recover)
 
         w = int(payload.get("width", 1344))
         h = int(payload.get("height", 768))
@@ -293,10 +389,13 @@ class JobManager:
             run_name = time.strftime("ui_%Y%m%d_%H%M%S") + f"_{suffix}"
             out_dir = self.runs_dir / run_name
             suffix += 1
+        if recover:
+            run_name, out_dir = source.name, source
 
         # Stage uploaded images in a separate temp folder outside out_dir (run.py requires empty out_dir)
         upload_dir = self.runs_dir / ".ui_uploads" / run_name
-        upload_dir.mkdir(parents=True, exist_ok=True)
+        if first_data:
+            upload_dir.mkdir(parents=True, exist_ok=False)
         try:
             first_path = decode_data_url(first_data, upload_dir / "first") if first_data else None
             last_path = decode_data_url(last_data, upload_dir / "last") if last_data else None
@@ -321,12 +420,15 @@ class JobManager:
             "--comfy", str(comfy),
             "--models", str(models),
             "--out", str(out_dir),
-            "--size", size_str,
-            "--seed", str(seed),
-            "--prompt", prompt,
-            "--encode-device", encode_device,
             *flags,
         ]
+        if recover:
+            cmd.extend(["--recover-run", str(source)])
+        elif source:
+            cmd.extend(["--from-run", str(source)])
+        else:
+            cmd.extend(["--size", size_str, "--seed", str(seed), "--prompt", prompt,
+                        "--encode-device", encode_device])
         if not use_cache:
             cmd.append("--no-cache")
         if first_path:
@@ -335,6 +437,8 @@ class JobManager:
             cmd.extend(["--last-frame", str(last_path)])
 
         stages = ["encode", "keyframes", "sample", "decode"] if first_path else ["encode", "sample", "decode"]
+        if source:
+            stages = ["sample", "decode"]
         with self.lock:
             self.stopping.clear()
             self.state = {
@@ -369,14 +473,16 @@ class JobManager:
                 folder = self.runs_dir / name
                 args = cmd.copy()
                 args[args.index("--out") + 1] = str(folder)
-                args[args.index("--seed") + 1] = str(seed + index)
+                if "--seed" in args:
+                    args[args.index("--seed") + 1] = str(seed + index)
                 with self.lock:
                     if self.stopping.is_set():
                         self.state["status"] = "cancelled"
                         return
                     st = self.state["stages"][0]
                     self.state.update(run_name=name, take=index + 1, stage=st,
-                                      stage_label=STAGE_LABELS[st], completed_stages={}, sample_progress=None)
+                                      stage_label=STAGE_LABELS[st], completed_stages={}, sample_progress=None,
+                                      pause_pending=False)
                     self.state["logs"].append(f"正在生成第 {index + 1}/{takes} 版，种子 {seed + index}")
                 if not self._run_worker(args, name, folder, index + 1 == takes):
                     break
@@ -427,6 +533,9 @@ class JobManager:
                 if cancelled:
                     self.state["status"] = "cancelled"
                     self.state["logs"].append("任务已手动停止。")
+                elif rc == h3_run.PAUSED and (out_dir / "recovery.json").is_file():
+                    self.state.update(status="paused", stage_label="已暂停", pause_pending=False)
+                    self.state["logs"].append("已写入断点。可在历史记录中继续本版，后续版本未启动。")
                 elif rc == 0 and (out_dir / "video.mp4").is_file():
                     self.state["status"] = "done" if final else "running"
                     self.state["stage"] = None
@@ -443,6 +552,25 @@ class JobManager:
                 if self.state["status"] != "cancelled":
                     self.state["status"] = "error"
                     self.state["error"] = str(exc)
+
+    def pause(self, run_name):
+        """Request a checkpoint at the end of the current model evaluation."""
+        with self.lock:
+            if (self.state["status"] != "running" or self.state.get("run_name") != run_name
+                    or self.state.get("stage") != "sample" or not self.state.get("sample_progress")
+                    or self.stopping.is_set() or self.state.get("pause_pending")):
+                return False
+            if not SAFE_NAME_RE.fullmatch(run_name) or run_name.startswith("."):
+                return False
+            folder = (self.runs_dir / run_name).resolve()
+            if folder.parent != self.runs_dir.resolve() or not (folder / "recovery.json").is_file():
+                return False
+            try:
+                (folder / h3_run.PAUSE_REQUEST).touch(exist_ok=False)
+            except OSError:
+                return False
+            self.state.update(pause_pending=True, stage_label="正在等待本步完成并保存")
+            return True
 
     def cancel(self):
         with self.lock:
@@ -511,6 +639,9 @@ def make_handler(manager):
                 return
             if path == "/api/history":
                 self._send_json(HTTPStatus.OK, scan_history(manager.runs_dir))
+                return
+            if path == "/api/interrupted":
+                self._send_json(HTTPStatus.OK, interrupted_runs(manager.runs_dir))
                 return
             if path.startswith("/api/video/"):
                 run_name = urllib.parse.unquote(path[len("/api/video/"):])
@@ -581,6 +712,11 @@ def make_handler(manager):
             if path == "/api/cancel":
                 stopped = manager.cancel()
                 self._send_json(HTTPStatus.OK, {"ok": True, "stopped": stopped})
+                return
+            if path.startswith("/api/pause/"):
+                name = urllib.parse.unquote(path[len("/api/pause/"):])
+                paused = manager.pause(name)
+                self._send_json(HTTPStatus.OK if paused else HTTPStatus.CONFLICT, {"ok": paused})
                 return
             if path == "/api/open-runs":
                 manager.runs_dir.mkdir(parents=True, exist_ok=True)
