@@ -12,6 +12,7 @@ import time
 
 import run as h3_run
 import webui as h3_web
+from render_options import RECIPES, default_prompt, render_flags
 
 HERE = Path(__file__).resolve().parent
 SERVER_NAME = "h3-lowvram"
@@ -140,7 +141,7 @@ class MCPJobRunner:
                 if st in h3_web.STAGE_LABELS:
                     self.state["stage"] = st
                     if st == "sample":
-                        self.state["sample_progress"] = {"percent": 0, "step": 0, "total": 4}
+                        self.state["sample_progress"] = {"percent": 0, "step": 0, "total": RECIPES[self.state.get("profile", "standard")].steps}
             elif text.startswith("Cache hit "):
                 parts = text.split(None, 3)
                 if len(parts) >= 3 and parts[2] in h3_web.STAGE_LABELS:
@@ -226,7 +227,8 @@ class MCPJobRunner:
 
         prompt = (args.get("prompt") or "").strip()
         if not prompt:
-            prompt = "Smooth natural motion. Steady camera." if first_path else h3_run.PROMPT
+            prompt = default_prompt(int(bool(first_path)) + int(bool(last_path)))
+        flags = render_flags(args)
 
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         req_name = (args.get("out_name") or "").strip()
@@ -255,6 +257,7 @@ class MCPJobRunner:
             "--seed", str(seed),
             "--prompt", prompt,
             "--encode-device", encode_device,
+            *flags,
         ]
         if not use_cache:
             cmd.append("--no-cache")
@@ -270,6 +273,7 @@ class MCPJobRunner:
                 "status": "running",
                 "run_name": run_name,
                 "output_dir": str(out_dir),
+                "profile": args.get("profile", "standard"),
                 "video_path": None,
                 "stage": stages[0],
                 "stages": stages,
@@ -413,17 +417,21 @@ TOOLS = [
         "description": (
             "Start a local MiniMax H3 silent MP4 generation job on an 8 GB VRAM / 16 GB RAM machine "
             "(supports text-to-video, single first-frame I2V, and first+last frame I2V). "
-            "Runs asynchronously in isolated subprocesses (~9 min for 1344x768x124, ~2-3 min for 512x288x39). "
+            "Runs asynchronously in isolated subprocesses. Chinese prompts are supported locally. "
             "Poll progress with h3_job_status. Only one job may run at a time."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "prompt": {"type": "string", "description": "Motion/scene description prompt (English recommended)."},
+                "prompt": {"type": "string", "description": "可直接输入中文，描述主体、动作、运镜与光线。"},
+                "profile": {"type": "string", "enum": list(RECIPES), "default": "standard",
+                            "description": "标准 4 步、实验快速、精细 6 步或原版 20 步。"},
+                "upscale": {"type": "boolean", "default": False, "description": "将 768p 等比放大并裁切到 1080p。"},
+                "crf": {"type": "integer", "minimum": 10, "maximum": 23, "description": "编码压缩程度，数值越小压缩越少。"},
                 "first_frame": {"type": "string", "description": "Optional local path to starting still image (PNG/JPEG/WebP)."},
                 "last_frame": {"type": "string", "description": "Optional local path to ending still image (PNG/JPEG/WebP). Requires first_frame."},
-                "width": {"type": "integer", "description": "Video width, multiple of 32 (32..1344, width*height <= 1344*768).", "default": 1344},
-                "height": {"type": "integer", "description": "Video height, multiple of 32 (32..1344, width*height <= 1344*768).", "default": 768},
+                "width": {"type": "integer", "description": "Video width, multiple of 32 up to 1344x768 area or 1920x1080 / 1080x1920.", "default": 1344},
+                "height": {"type": "integer", "description": "Video height, multiple of 32 up to 1344x768 area or 1920x1080 / 1080x1920.", "default": 768},
                 "frames": {
                     "type": "integer",
                     "description": "Frame count at 24 fps. Must be one of 5, 22, 39, 56, 73, 90, 107, 124 (124 = 5.17s).",
@@ -432,7 +440,7 @@ TOOLS = [
                 },
                 "seed": {"type": "integer", "description": "Random uint64 seed.", "default": 31},
                 "encode_device": {"type": "string", "enum": ["gpu", "cpu"], "description": "Text/vision encoder device. Default 'gpu' (~11x faster).", "default": "gpu"},
-                "use_cache": {"type": "boolean", "description": "Reuse cross-task conditioning/keyframe cache in .cache/. Default true.", "default": True},
+                "use_cache": {"type": "boolean", "description": "Reuse matching stages including MP4. Change seed for variations.", "default": True},
                 "out_name": {"type": "string", "description": "Optional safe folder name under runs/ (auto-generated if omitted)."},
                 "wait_seconds": {"type": "number", "description": "Optional seconds (0..300) to wait before returning initial status. Default 0 (return immediately).", "default": 0},
             },
@@ -441,7 +449,7 @@ TOOLS = [
     },
     {
         "name": "h3_job_status",
-        "description": "Check the status, active stage, sampling step progress (1/4..4/4), elapsed seconds, recent logs, and output video_path of the current or most recent H3-LowVRAM job.",
+        "description": "Check the status, active stage, sampling step progress, elapsed seconds, recent logs, and output video_path of the current or most recent H3-LowVRAM job.",
         "inputSchema": {
             "type": "object",
             "properties": {

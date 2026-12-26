@@ -46,15 +46,30 @@ Review the [upstream model license](https://huggingface.co/MiniMaxAI/MiniMax-H3/
 ```powershell
 # Five-frame smoke test
 & $Py run.py --comfy $Comfy --models $Models --out runs\smoke
-# Reproduce the leaf example
+# Generate a new leaf clip with the default Chinese prompt
 & $Py run.py --comfy $Comfy --models $Models --size 1344x768x124 --out runs\leaf
 # Custom prompt
 & $Py run.py --comfy $Comfy --models $Models --size 960x544x124 --seed 42 --prompt "A paper boat drifts down a quiet stream in warm sunlight." --out runs\boat
 ```
 
-Use a fresh directory per job. Dimensions must be multiples of 32 with area up to 1344 × 768. Allowed frame counts are 5, 22, 39, 56, 73, 90, 107 and 124. Output is video.mp4 in the chosen directory. The job.json file includes the prompt.
+Use a fresh directory per job. Regular dimensions are multiples of 32, with sides up to 1344 and area up to 1344 × 768. Allowed frame counts are 5, 22, 39, 56, 73, 90, 107 and 124. Output is video.mp4 in the chosen directory. The job.json file includes the prompt.
 
-Cross-task feature caching is enabled by default in `.cache/` (configure with `--cache-dir` or disable with `--no-cache`). `conditioning.pt` is keyed by image digests and order, preprocessing, width, height, prompt, text-encoder hash, `--encode-device` and ComfyUI version (excluding seed and frame count). `keyframes.pt` is keyed by image digests and order, preprocessing, width, height, frame count and VAE hash (excluding prompt and seed). Cache writes are atomic and SHA-256 verified on read; corrupted entries are automatically evicted and recomputed. Metadata JSON files do not store raw prompts or image paths, but cached `.pt` tensors contain private features and `.cache/` is gitignored.
+### Chinese, speed and quality
+
+Pass Chinese text directly with `--prompt` or a UTF-8 file with `--prompt-file examples/leaf-zh.txt`. Text is processed locally. The Web UI has optional Chinese camera phrases, up to four sequential takes with incrementing seeds, and explicit controls to recall parameters. Check the images separately before resubmitting.
+
+| Profile | Steps | LoRA | CRF | Behavior |
+|---|---:|---:|---:|---|
+| standard | 4 | 1.0 | 16 | Original dense sampling |
+| fast | 4 | 1.0 | 16 | Experimental SOL sparse attention on eligible layers and long sequences |
+| detail | 6 | 0.8 | 13 | Experimental alternative for same-seed comparisons |
+| base | 20 | 0 | 13 | No acceleration LoRA |
+
+Use `--profile fast` only on a compatible GPU with SOL support in ComfyUI and comfy-kitchen. Sampling changes can alter motion and detail. More steps may help some shots. Override compression using `--crf 10` through `--crf 23`. Lower values typically produce larger files.
+
+For experimental full HD, use `--size 1920x1080x124` or `--size 1080x1920x124`. The model samples on a 32-pixel grid with a short side of 1088. FFmpeg crops four pixels off both edges of that axis. Long sequences use head-wise attention and tiled MLP rows for lower peak memory. For a separate Lanczos upscale, use `--size 1344x768x124 --upscale` or the portrait equivalent. See [ComfyUI guidance on H3 resolution](https://docs.comfy.org/tutorials/video/minimax/minimax-h3) and [test notes](BENCHMARK.md).
+
+Stage caching is enabled in `.cache/` by default. Set `--cache-dir` or use `--no-cache` to bypass reuse. Repeated jobs may hit all stages including the MP4. Changing just the seed resamples, and changing just CRF or upscale only runs decode/export. The sample and decode caches are bounded to about 1 GiB each. Hashes are checked on read. Keep all cached features, videos, local settings and `runs/.ui_uploads/` private. After changing model files or local ComfyUI code, verify the weights and use a fresh cache. Run `inspect_run.py runs/leaf` to audit a completed job locally.
 
 To recover from an interruption, repeat the same command with `--resume`. The supervisor checks the job configuration and recorded hashes, then restarts at the first incomplete stage. Sampling restarts from step one if interrupted. Use a new directory after software changes. Only load trusted checkpoints and your own run directories.
 

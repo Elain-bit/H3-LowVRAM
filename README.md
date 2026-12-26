@@ -8,7 +8,9 @@
 
 > Powered by MiniMax H3 · 非官方实验项目。上图和样片均由 AI 生成。本仓库只提供推理脚本和示例，不附带模型权重。
 
-在 RTX 5070 Laptop 8 GB、16 GB 系统内存和 NVMe SSD 上，实测生成 **1344 × 768、124 帧、24 fps、5.17 秒**的静音 MP4。经 GPU 分层图文编码与 Windows 内存预读/工作集调度无损优化后，768p 单图冷启动完整四阶段耗时已从 **19 分 00 秒降至 9 分 08 秒**（命中跨任务缓存后约 **8 分 23 秒**），不含下载和启动前校验。[查看实测明细](BENCHMARK.md)。这里的 8 GB + 16 GB 是一台机器的测试配置，不能当作官方最低配置或对所有同容量设备的保证。
+测试机为 RTX 5070 Laptop 8 GB、16 GB 系统内存、NVMe SSD。单图历史测试中，1344 × 768、124 帧、24 fps 的静音短片耗时 9 分 08 秒。文生视频、首尾双图、不同功耗下的耗时应分开看。[查看实测条件和阶段耗时](BENCHMARK.md)。同容量机器可能表现不同。
+
+**现在可以直接输入中文。** 已完成环境配置后，双击 `start_webui.bat`，拖入首帧或首尾两张图，输入动作，选「标准」开始生成。留空图片即可文生视频。建议先试 512 × 288 的 39 帧小样，再用 1344 × 768 的 124 帧出片。测试短片和正式片的构图与动态可能不同。
 
 ## 如何装下约 41.4 GB 的权重
 
@@ -70,14 +72,41 @@ py -3.13 -m venv "$Comfy\.venv"
 # 5 帧小测试，验证各阶段能否完成
 & $Py run.py --comfy $Comfy --models $Models --out runs\smoke
 
-# 复现绿叶样片，使用默认英文提示词和种子 31
+# 使用默认中文提示词和种子 31 生成一条新的绿叶短片
 & $Py run.py --comfy $Comfy --models $Models --size 1344x768x124 --out runs\leaf
 
 # 换一个镜头
-& $Py run.py --comfy $Comfy --models $Models --size 960x544x124 --seed 42 --prompt "A paper boat drifts down a quiet stream in warm sunlight." --out runs\boat
+& $Py run.py --comfy $Comfy --models $Models --size 960x544x124 --seed 42 --prompt "一艘白色小纸船顺流而下，暖阳映在溪水上。镜头平稳地跟拍。" --out runs\boat
 ```
 
-尺寸格式为 宽x高x帧数。宽高为 32 的倍数，面积最多 1344×768，帧数限定 5、22、39、56、73、90、107、124。短片测试的运动质量可能较低。每次新任务请使用不同的空目录。
+尺寸格式为 宽x高x帧数。常规宽高为 32 的倍数，单边不超过 1344，面积最多 1344×768。另可选 1920×1080 或 1080×1920，帧数限定 5、22、39、56、73、90、107、124。短片测试的运动质量可能较低。每次新任务请使用不同的空目录。
+
+## 中文、速度与画质
+
+模型在本地读取中文，不需要翻译服务、API 密钥或英文中转。命令行可用 `--prompt "中文内容"` 或 `--prompt-file "中文提示词.txt"`，二选一。文本文件用 UTF-8 保存，可以换行。网页可导入 .txt，点击运镜短语后可以继续修改，最终以文本框里的内容为准。
+
+先写主体和动作，再写结尾和镜头。首尾双图的提示词重点放在中间的变化。例子见 [落叶提示词](examples/leaf-zh.txt)。
+
+| 采样选项 | 步数 | LoRA 强度 | 导出 CRF | 适合的用途 |
+|---|---:|---:|---:|---|
+| `--profile standard` | 4 | 1.0 | 16 | 默认，沿用原版工作流的完整注意力 |
+| `--profile fast` | 4 | 1.0 | 16 | 实验性 SOL 稀疏注意力，可能改变细节和运动。短序列可能回退到完整注意力 |
+| `--profile detail` | 6 | 0.8 | 13 | 增加计算量，适合同种子试拍比较 |
+| `--profile base` | 20 | 0 | 13 | 关闭加速 LoRA，耗时长，适合对照实验 |
+
+快速模式依赖支持 SOL 的显卡、ComfyUI 和 comfy-kitchen。精细和原版模式是可选实验，步数增加不保证特定镜头更好。单独指定 `--crf 10` 至 `--crf 23` 可调 H.264 压缩，数值越低一般文件越大。降低压缩不会补出生成时缺失的纹理。
+
+### 两种 1080p 路径
+
+```powershell
+# 高分辨率直接生成。初次验证可将 124 换成 22
+& $Py run.py --comfy $Comfy --models $Models --size 1920x1080x124 --prompt-file examples/leaf-zh.txt --first-frame examples/first.png --last-frame examples/last.png --crf 13 --out runs/fullhd
+
+# 先在 768p 画布采样，再以 Lanczos 等比放大并裁切
+& $Py run.py --comfy $Comfy --models $Models --size 1344x768x124 --prompt-file examples/leaf-zh.txt --first-frame examples/first.png --last-frame examples/last.png --upscale --crf 13 --out runs/upscaled
+```
+
+直接生成使用 1920×1088 的模型画布，沿短边两侧各裁掉 4 像素，竖屏同理。长序列按独立的注意力头和前馈层行分块，每个查询仍能访问完整序列。默认 768p 保持原始计算路径。[ComfyUI 的 H3 教程](https://docs.comfy.org/tutorials/video/minimax/minimax-h3)介绍了训练分辨率和放大建议。超出训练尺寸会增加显存和时间，也可能出现结构异常。
 
 ## 图生视频与首尾帧
 
@@ -87,10 +116,10 @@ py -3.13 -m venv "$Comfy\.venv"
 
 ```powershell
 # 单图，镜头保持固定
-& $Py run.py --comfy $Comfy --models $Models --size 512x288x39 --first-frame "examples/first.png" --prompt "A green leaf falls onto the clear pond, sending circular ripples across the surface. Fixed camera." --out runs\single
+& $Py run.py --comfy $Comfy --models $Models --size 512x288x39 --first-frame "examples/first.png" --prompt "一片绿色的叶子缓缓飘落到水面上，涟漪向外扩散。固定镜头。" --out runs\single
 
 # 首尾帧，用中间动作衔接
-& $Py run.py --comfy $Comfy --models $Models --size 512x288x39 --first-frame "examples/first.png" --last-frame "examples/last.png" --prompt "A green leaf falls onto the clear pond, sending circular ripples across the surface. Fixed camera." --out runs\pair
+& $Py run.py --comfy $Comfy --models $Models --size 512x288x39 --first-frame "examples/first.png" --last-frame "examples/last.png" --prompt "一片绿色的叶子缓缓飘落到水面上，涟漪向外扩散。固定镜头。" --out runs\pair
 ```
 
 输入会按 EXIF 方向旋转、居中裁切到目标比例并缩放。建议两图比例、构图和光照接近。竖屏可使用 288x512x39。模型根据图像生成关键帧，不会强行拼入原图，细节可能变化。用 --resume 时请再次指定原始图片，程序会核对文件内容哈希。任务目录含图像特征，按私密素材管理。
@@ -127,11 +156,20 @@ py -3.13 -m venv "$Comfy\.venv"
 
 ## 4. 跨任务缓存与中断续跑
 
-程序默认启用跨任务特征缓存（默认目录 `.cache/`，可用 `--cache-dir` 自定义或 `--no-cache` 禁用）：
+默认使用 `.cache/`，可用 `--cache-dir` 自定义或 `--no-cache` 关闭跨任务缓存。每个任务仍在自己的目录中保存完整输出。网页的「连续生成」按种子递增，串行生成 1 到 4 版，当前批次出错或停止后不再启动后续版本。历史成片的「复用参数」会取回提示词和设置，图片需要自行核对。
 
-- **图文编码缓存（`conditioning.pt`）**：键包含图片内容哈希与顺序、预处理方式、宽高、提示词、文本编码器哈希、编码设备及 ComfyUI 版本（不含种子与帧数）。仅换 `--seed` 或调整帧数时直接跳过编码。
-- **关键帧缓存（`keyframes.pt`）**：键包含图片内容哈希与顺序、预处理方式、宽高、帧数（决定尾帧索引）及 VAE 哈希（不含提示词与种子）。改提示词或换种子时可复用。
-- **安全与隐私**：缓存采用原子写入并校验 SHA-256，损坏项会自动剔除重算；缓存 JSON 元数据不记录原始提示词或本地图片路径，但 `.pt` 仍包含图像/文本特征，请按私密文件管理（`.cache/` 已列入 `.gitignore`）。
+| 操作 | 重做的阶段 |
+|---|---|
+| 所有参数和输入都相同 | 命中完整缓存时只复制并校验文件 |
+| 只调整 CRF 或切换 `--upscale` | 解码和导出 |
+| 改种子或采样模式 | 采样、解码和导出 |
+| 改提示词，仍用同样的图和尺寸 | 图文编码、采样、解码和导出 |
+| 只改帧数 | 采样、解码和导出，首尾双图还会重算关键帧索引 |
+
+采样和导出分别最多保留约 1 GiB 的缓存副本，过期清理不影响任务目录。命中时检查文件 SHA-256。模型文件的完整性可用 `--verify --check` 验证。修改底层环境、模型或本地补丁后建议更换缓存目录。缓存包含特征、潜变量和成片，任务目录包含提示词，网页上传原图保存在 `runs/.ui_uploads/`。请将这些本地文件按私密数据保管。
+
+用 `& $Py inspect_run.py runs/fullhd --first-frame examples/first.png --last-frame examples/last.png` 可离线检查实际尺寸、帧数、文件摘要、阶段耗时、帧间变化和首尾误差。后两项仅供同素材对照，不等于主观画质评分。
+
 - **编码设备切换**：默认 `--encode-device gpu`（8 GB 显存下峰值约 4.9–5.4 GB）；若其他软件占用了显存，可加 `--encode-device cpu` 回退到 CPU 编码。
 
 中断后在原命令末尾加上 `--resume`，使用相同提示词、种子、尺寸、编码设备、权重和输出目录即可续跑。

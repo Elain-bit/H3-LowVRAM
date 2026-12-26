@@ -8,8 +8,10 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 import safetensors
+from render_options import RECIPES, canvas, video_filters
 
 sys.path.insert(0, os.getcwd())
 stage, output, model_dir = sys.argv[1:4]
@@ -17,7 +19,8 @@ del sys.argv[1:4]
 out = Path(output)
 models = Path(model_dir)
 job = json.loads((out / "job.json").read_text(encoding="utf8"))
-width, height, count = job["size"]
+width, height, count = canvas(job["size"])
+recipe = RECIPES[job.get("profile", "standard")]
 paths = {key: (models / value["path"]).resolve() for key, value in job["weights"].items()}
 original_open = safetensors.safe_open
 BLOCK_RANGES = {}
@@ -223,6 +226,7 @@ def encode():
 
 
 def sample():
+    from h3_memory import prepare_model
     from comfy_extras import nodes_custom_sampler as cs, nodes_minimax_h3 as h3
     cond = torch.load(out / "conditioning.pt", map_location="cpu", weights_only=True)
     if job.get("images"):
@@ -231,13 +235,15 @@ def sample():
         cond = node_helpers.conditioning_set_values(cond, {"minimax_keyframes": frames})
     latent = h3._empty_av_latent(width, height, count)[0]
     model = nodes.UNETLoader().load_unet(paths["diffusion_models"].name, "default")[0]
-    model = nodes.LoraLoaderModelOnly().load_lora_model_only(model, paths["loras"].name, 1.0)[0]
+    if recipe.lora:
+        model = nodes.LoraLoaderModelOnly().load_lora_model_only(model, paths["loras"].name, recipe.lora)[0]
+    model = prepare_model(model, recipe, width, height, count)
     pool = None
     try:
         if hasattr(model.model.diffusion_model, "blocks"):
             pool = _attach_block_memory_hooks(model.model.diffusion_model.blocks, lookahead=True, wrap=True)
         guide = cs.BasicGuider.execute(model, cond)[0]
-        sigmas = cs.BasicScheduler.execute(model, "simple", 4, 1.0)[0]
+        sigmas = cs.BasicScheduler.execute(model, "simple", recipe.steps, 1.0)[0]
         noise = cs.RandomNoise.execute(job["seed"])[0]
         sampler = cs.KSamplerSelect.execute("res_multistep")[0]
         result = cs.SamplerCustomAdvanced.execute(noise, guide, sampler, sigmas, latent)[0]
@@ -258,13 +264,18 @@ def decode():
         raise ValueError(f"Unexpected frame shape: {frames.shape}")
     tmp = out / "pending.mp4"
     cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-           "-s", f"{width}x{height}", "-framerate", "24", "-i", "pipe:0",
-           "-an", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", str(tmp)]
+           "-s", f"{width}x{height}", "-framerate", "24", "-i", "pipe:0"]
+    filters = video_filters(job["size"], job.get("upscale", False))
+    if filters:
+        cmd.extend(["-vf", filters])
+    cmd.extend(["-an", "-c:v", "libx264", "-crf", str(job.get("crf", recipe.crf)),
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(tmp)])
     with subprocess.Popen(cmd, stdin=subprocess.PIPE) as process:
         for frame in frames:
             if not torch.isfinite(frame).all():
                 raise ValueError("Non-finite pixels")
-            process.stdin.write((frame.clamp(0, 1) * 255).byte().cpu().numpy().tobytes())
+            rgb = (frame.clamp(0, 1) * 255).byte().cpu().contiguous().numpy()
+            process.stdin.write(memoryview(rgb).cast("B"))
         process.stdin.close()
         if process.wait():
             raise RuntimeError("FFmpeg encoding failed")
@@ -272,4 +283,7 @@ def decode():
 
 
 with torch.inference_mode():
+    started = time.monotonic()
     {"encode": encode, "keyframes": keyframes, "sample": sample, "decode": decode}[stage]()
+    peak = torch.cuda.max_memory_allocated() / 2**20 if torch.cuda.is_initialized() else 0
+    print(f"H3 metrics {stage} elapsed={time.monotonic()-started:.2f}s peak_torch={peak:.0f} MiB", flush=True)

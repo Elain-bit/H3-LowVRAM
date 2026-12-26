@@ -1,4 +1,5 @@
 import argparse
+from contextlib import nullcontext
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,6 +9,12 @@ import run
 
 
 class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        # These tests stub every CUDA subprocess. Do not contend with a real render.
+        lock = patch("run.gpu_slot", return_value=nullcontext())
+        lock.start()
+        self.addCleanup(lock.stop)
+
     def test_sizes(self):
         for size in ("320x192x5", "512x288x22", "1344x768x124"):
             self.assertEqual(run.parse_size(size), tuple(map(int, size.split("x"))))
@@ -132,13 +139,14 @@ class PipelineTests(unittest.TestCase):
 
             # Privacy check: cache JSON must not store raw prompt or image paths
             meta_files = list(cache_dir.rglob("*.json"))
-            self.assertEqual(len(meta_files), 2)
+            self.assertEqual(len(meta_files), 4)
             for mf in meta_files:
                 text = mf.read_text(encoding="utf8")
                 self.assertNotIn(secret_prompt, text)
                 self.assertNotIn("secret_dir_first", text)
                 self.assertNotIn("secret_dir_last", text)
 
+            self.assertEqual(invoke("same_run"), [])
             # 2. Seed change hits both encode and keyframes caches
             self.assertEqual(invoke("run2", seed="32"), ["sample", "decode"])
 
