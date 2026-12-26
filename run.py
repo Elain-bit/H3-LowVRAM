@@ -109,6 +109,9 @@ def render_key(stage, config, runtime, inputs):
     elif stage in ("decode", "frames"):
         # Sampling changes are already reflected in the saved latent digest.
         payload["runtime"] = {k: v for k, v in runtime.items() if k not in ("memory", "step_state")}
+        if isinstance(runtime.get("stamps"), dict):
+            needed = ("nodes", "vae", "ffmpeg") if stage == "decode" else ("nodes", "vae")
+            payload["runtime"]["stamps"] = {k: runtime["stamps"].get(k) for k in needed}
         payload.update(latent=inputs["sample"], vae=config["weights"]["vae"]["sha256"])
         if stage == "decode":
             payload.update(crf=config.get("crf", recipe.crf), upscale=config.get("upscale", False))
@@ -125,11 +128,12 @@ def runtime_id(app, models):
             packages[name] = metadata.version(name)
         except metadata.PackageNotFoundError:
             packages[name] = None
-    stamps = []
-    for path in [app / "nodes.py", Path(shutil.which("ffmpeg") or "ffmpeg"),
-                 *(models / item["path"] for item in FILES.values())]:
+    stamps = {}
+    paths = {"nodes": app / "nodes.py", "ffmpeg": Path(shutil.which("ffmpeg") or "ffmpeg")}
+    paths.update({name: models / item["path"] for name, item in FILES.items()})
+    for name, path in paths.items():
         if path.is_file():
-            stamps.append(path.stat().st_mtime_ns)
+            stamps[name] = path.stat().st_mtime_ns
     return dict(comfy=comfy_version(app), versions=packages, stamps=stamps,
                 worker=digest(HERE / "worker.py"), options=digest(HERE / "render_options.py"),
                 memory=digest(HERE / "h3_memory.py"), export=digest(HERE / "video_export.py"),

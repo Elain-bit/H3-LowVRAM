@@ -139,6 +139,8 @@ if WIN32_PREFETCH is not None:
 
 torch.set_num_threads(min(8, os.cpu_count() or 4))
 for key, path in paths.items():
+    if stage in ("decode", "keyframes") and key != "vae":
+        continue
     folder_paths.add_model_folder_path(key, str(path.parent), is_default=True)
     if Path(folder_paths.get_full_path_or_raise(key, path.name)).resolve() != path:
         raise RuntimeError(f"Model path conflict: {path}")

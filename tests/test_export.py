@@ -110,6 +110,13 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(run.digest(original / "video.mp4"), run.digest(cold / "video.mp4"))
         self.assertEqual(run.digest(self.source / "latent.pt"), self.sha)
 
+    def test_rgb_cache_depends_on_vae_but_not_unrelated_weights(self):
+        def key(stage="frames", **stamps):
+            return run.render_key(stage, self.cfg, {"stamps": stamps}, {"sample": self.sha})
+        self.assertEqual(key(vae=7), key(vae=7, diffusion_models=1, text_encoders=3, ffmpeg=8))
+        self.assertNotEqual(key(vae=7), key(vae=8))
+        self.assertNotEqual(key("decode", vae=7, ffmpeg=8), key("decode", vae=7, ffmpeg=9))
+
     def test_corrupt_raw_cache_recomputes_only_decode(self):
         self.invoke("prep")
         entry = next((self.cache / "frames").glob("*.rgb"))
