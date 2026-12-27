@@ -52,6 +52,37 @@ The 17.7% figure concerns sampling only. Power throttling changed during the ref
 
 Standard full HD sampling succeeded on the 8 GB test machine. The 1920×1088 canvas was center-cropped to 1920×1080. The 72.75 s export used an existing 768p latent and excludes its original generation cost. Both outputs passed a full 124-frame decode. Portrait full HD has only been checked at the export-filter level.
 
+## 断点恢复 / Resuming a real GPU job
+
+同一中文首尾帧任务，快速模式，1344×768，39 帧，种子 31。保留完全相同的图文特征、关键帧和模型。两次均关闭跨任务缓存。对照从已完成的输入阶段开始，连续计算 4 步。另一份任务在保存第 2 步后退出，在新进程中恢复。
+
+| 实测 | 连续运行 | 重新启动后 |
+|---|---:|---:|
+| 实际重新计算的步骤 | 4 | 2 |
+| SOL 调用 | 138 | 92 |
+| 采样阶段（秒） | 300.09 | 152.42 |
+| 启动至导出完成（秒） | 336.95 | 189.09 |
+
+暂停前前两次模型计算共 152.93 秒。重启后回放这两步分别花费 0.018 和 0.031 秒。这里的节省是避免重新计算已完成的部分。主动暂停会增加进程重启开销。两次解码后的 39 帧均相同，首尾误差 7.044 和 7.238。
+
+The uninterrupted control and the resumed fast run produced identical SHA-256 hashes for both outputs. This is one paired test with identical stored inputs and software. Resume time excludes the original work before pausing.
+
+- `latent.pt` — `2c1397f260630bd99d3403ee8daad7526f8fbb9978b2d7f91fe59a52397e3ed8`
+- `video.mp4` — `a03dd99ec789970db3ac2ef37783231cbb3ce142eb4f44095fff471460aaf435`
+
+## 从历史重新导出 / Re-exporting from history
+
+同一个 768p 快速任务的潜变量，124 帧，24 fps。首次用独立的模型目录验证，目录中只有 2,811,065,184 字节的视频 VAE。未加载文本模型、主模型和 LoRA。两次均输出到新目录。
+
+| 输入与交付 | 总耗时 | 对照 |
+|---|---:|---|
+| 首次解码到 1344×768，CRF 16，同时写入 383,975,424 字节原始 RGB | 67.67 秒 | 与原 768p 成片逐字节相同 |
+| 复用 RGB，等比放大到 1920×1080，CRF 13 | 3.02 秒 | 与 72.75 秒的完整解码放大版逐字节相同 |
+
+两份放大视频的 MP4 SHA-256 都是 `9a5cbf3a3b6846e7ce1ad0aa59b2e6d2ff7355fe529fc0ca04c8cb70b15145c8`，124 帧解码后差异帧数为零。
+
+Re-encoding from cached RGB took 3.02 s after a prior VAE decode. This is the additional cost of an upscale from 768p. It excludes initial generation and does not measure native full HD sampling.
+
 ## Development measurements / 开发阶段记录
 
 | Experiment | Sampling process | Decode process | Notes |

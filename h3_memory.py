@@ -71,9 +71,14 @@ def _tile_attention(attn, rows=4096, heads_per_call=8):
         if x.ndim != 2 or len(x) < 40000 or rope_freqs is None:
             return original(x, rope_freqs=rope_freqs, transformer_options=transformer_options or {})
         n, heads, dim = len(x), attn.heads, attn.head_dim
-        bank = x.new_empty(n, 3, heads, dim)
         with _reuse_casts(attn.qkv_proj):
-            for i in range(0, n, rows):
+            # Materializing the LoRA-adjusted weight temporarily needs more space
+            # than the cached cast. Finish that work before allocating full QKV.
+            initial = attn.qkv_proj(x[:rows]).view(-1, 3, heads, dim)
+            bank = x.new_empty(n, 3, heads, dim)
+            bank[:rows].copy_(initial)
+            del initial
+            for i in range(rows, n, rows):
                 bank[i:i + rows].copy_(attn.qkv_proj(x[i:i + rows]).view(-1, 3, heads, dim))
         q, k, v = bank.unbind(1)
         quant.ck.rms_rope_split_half_(
@@ -146,7 +151,19 @@ def _sparse(model, state):
 def prepare_model(model, recipe, width, height, count, state):
     if width * height > 1344 * 768 and count >= 56:
         print("H3 wide canvas: split independent heads and MLP rows", flush=True)
-        for block in model.model.diffusion_model.blocks:
+        import torch
+
+        def release_unused(_block, _args):
+            # Wide H3 frames leave little room for the driver and desktop.
+            # Drop unused CUDA allocator slabs at attention-mode boundaries
+            # and periodically between blocks. Live tensors stay on device.
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+
+        blocks = model.model.diffusion_model.blocks
+        for i, block in enumerate(blocks):
+            if i in (0, 2, len(blocks) - 2) or (i > 2 and (i - 2) % 12 == 0):
+                block.register_forward_pre_hook(release_unused)
             _tile_mlp(block.mlp)
             _tile_attention(block.attn)
     return _sparse(model, state) if recipe.sparse else model
