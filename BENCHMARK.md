@@ -2,6 +2,23 @@
 
 **AI-generated media · Powered by MiniMax H3**
 
+## 本轮 1080p 对照 / Full HD comparison
+
+版本 `2890aa3`。测试机配置见下表。固定同一份已编码的[中文提示词](examples/leaf-zh.txt)、[首帧](examples/first.png)与[尾帧](examples/last.png)，种子 31，4 步，LoRA 1.0，CRF 13。1920×1088 直接采样，上下各裁 4 像素，输出 1920×1080、24 fps、124 帧。新版先投影第一块再申请完整的 QKV 工作区，在长序列的部分层之间释放空闲 CUDA 缓存。保留原有的每组 8 个注意力头、每块 4096 行和原采样步数。
+
+| 模式 | 旧版采样 | 新版采样 | 采样耗时变化 | 新版解码与导出 | 新版任务总计 |
+|---|---:|---:|---:|---:|---:|
+| 标准 | 3807.84 秒 | 3686.55 秒 | −3.19% | 136.65 秒 | 3823.42 秒（63 分 43 秒） |
+| 快速 | 3508.20 秒 | 2304.50 秒 | −34.31% | 137.41 秒 | 2442.24 秒（40 分 42 秒） |
+
+- 标准模式的采样分配峰值从 6458 降到 6075 MiB。两次的 `latent.pt` 和 MP4 摘要分别相同，解码后不同帧数为 0/124。四步模型耗时约 921、919、918、918 秒。
+- 快速模式的采样分配峰值从 6522 降到 6492 MiB。四步模型耗时约 920、527、461、377 秒。两个快速版的 124 帧均有差异，亮度平均绝对差 2.073/255。新版首尾帧相对输入的 RGB 误差为 5.640 和 5.975。两个新版都通过完整解码，未发现相邻重复帧。
+- 新版两项均命中输入缓存，采样和解码重新运行。旧标准版包含首次图文与关键帧编码，模式间对比请看采样列。峰值指 PyTorch 的分配统计。Windows 仍需额外显存，测试期间 GPU 功耗和共享显存会变化，单次测量不能保证其他机器的提速幅度。
+
+Both new runs reused the input tensors. Standard produced identical latent and video files to the original standard run. The fast mode reduced sampling time by 34.31% on this pair of runs and changed pixels. Compare the sampling columns to exclude different encoding cache states. Reported memory is peak PyTorch allocation during sampling.
+
+## 测试机与最初样片 / Machine and original sample
+
 | Setting | Value |
 | --- | --- |
 | Device | NVIDIA RTX 5070 Laptop GPU, 8 GB VRAM |
@@ -63,7 +80,7 @@ Standard full HD sampling succeeded on the 8 GB test machine. The 1920×1088 can
 | 采样阶段（秒） | 300.09 | 152.42 |
 | 启动至导出完成（秒） | 336.95 | 189.09 |
 
-暂停前前两次模型计算共 152.93 秒。重启后回放这两步分别花费 0.018 和 0.031 秒。这里的节省是避免重新计算已完成的部分。主动暂停会增加进程重启开销。两次解码后的 39 帧均相同，首尾误差 7.044 和 7.238。
+第 1、2 步原先共计算 152.93 秒。重启后回放这两步分别花费 0.018 和 0.031 秒。这里的节省是避免重新计算已完成的部分。主动暂停会增加进程重启开销。两次解码后的 39 帧均相同，首尾误差 7.044 和 7.238。
 
 The uninterrupted control and the resumed fast run produced identical SHA-256 hashes for both outputs. This is one paired test with identical stored inputs and software. Resume time excludes the original work before pausing.
 

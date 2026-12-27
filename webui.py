@@ -1,6 +1,7 @@
 """Minimal local Web UI for H3-LowVRAM. Uses Python stdlib only and delegates all GPU work to run.py."""
 import argparse
 import base64
+from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -17,6 +18,7 @@ import urllib.parse
 import webbrowser
 
 import run as h3_run
+from comparison import history_viewer
 from render_options import RECIPES, default_prompt, export_size, render_flags
 
 HERE = Path(__file__).resolve().parent
@@ -101,29 +103,39 @@ def validate_paths(comfy_str, models_str, *, decode_only=False):
 
 def resolve_export(runs_dir, request):
     """Limit the Web UI and MCP to verified local history, never arbitrary paths."""
-    recover = "recover_run" in request
-    if "from_run" not in request and not recover:
+    sources = [key for key in ("recover_run", "from_run", "variant_of") if key in request]
+    if not sources:
         return request, None
+    if len(sources) != 1:
+        raise ValueError("请选择一种历史任务操作")
+    recover = sources[0] == "recover_run"
+    variant = sources[0] == "variant_of"
     if recover and any(k in request for k in ("from_run", "out_name", "crf", "upscale")):
         raise ValueError("续跑时不能指定新的导出选项或任务目录")
-    name = request["recover_run" if recover else "from_run"]
+    name = request[sources[0]]
     if not isinstance(name, str) or not SAFE_NAME_RE.fullmatch(name) or name.startswith("."):
         raise ValueError("请选择历史记录中的任务")
     source = (runs_dir / name).resolve()
     if source.parent != runs_dir.resolve() or source.name != name:
         raise ValueError("历史任务目录无效")
-    if any(k in request for k in ("prompt", "first_frame", "last_frame", "seed", "profile",
-                                  "width", "height", "frames", "takes", "encode_device")):
-        raise ValueError("重新导出时不能改变原来的场景、种子和采样设置")
-    if recover:
+    locked = ("prompt", "first_frame", "last_frame", "width", "height", "frames", "encode_device")
+    if not variant:
+        locked += ("seed", "profile", "takes")
+    if any(k in request for k in locked):
+        raise ValueError("此操作不能改变原来的场景和输入设置")
+    if variant:
+        cfg, _ = h3_run.input_source(source)
+    elif recover:
         if (source / "video.mp4").exists():
             raise ValueError("任务已有成片，可选择重新导出")
         cfg = h3_run.recovery_source(source)
     else:
         cfg, _ = h3_run.export_source(source)
     w, h, n = cfg["size"]
-    updated = dict(request, width=w, height=h, frames=n, seed=cfg["seed"],
-                   prompt=cfg["prompt"], profile=cfg.get("profile", "standard"))
+    updated = dict(request, width=w, height=h, frames=n, prompt=cfg["prompt"],
+                   encode_device=cfg.get("encode_device", "gpu"))
+    updated.setdefault("seed", cfg["seed"])
+    updated.setdefault("profile", cfg.get("profile", "standard"))
     updated.setdefault("upscale", bool(cfg.get("upscale")))
     if updated.get("crf") is None:
         updated["crf"] = cfg.get("crf")
@@ -189,16 +201,19 @@ def decode_data_url(data_url, dest_stem):
     return dest
 
 
-def scan_history(runs_dir=RUNS_DIR, limit=30):
+def scan_history(runs_dir=RUNS_DIR, limit=30, *, only=None):
     items = []
     if not runs_dir.is_dir():
         return items
     entries = []
     for child in runs_dir.iterdir():
+        if only is not None and child.name not in only:
+            continue
         if not child.is_dir() or not SAFE_NAME_RE.fullmatch(child.name) or child.name.startswith("."):
             continue
         video = (child / "video.mp4").resolve()
-        if video.is_relative_to(runs_dir.resolve()) and video.is_file():
+        if (not child.is_symlink() and video.parent == runs_dir.resolve() / child.name
+                and video.name == "video.mp4" and video.is_file()):
             try:
                 entries.append((video.stat().st_mtime, child, video))
             except OSError:
@@ -225,12 +240,16 @@ def scan_history(runs_dir=RUNS_DIR, limit=30):
                     total_sec += sec
                     stages[st] = {"seconds": round(sec, 2), "cached": bool(info.get("cached", False)),
                                   "steps_reused": info.get("steps_reused", 0),
+                                  "shared_first": bool(info.get("shared_first")),
                                   "prior_model_seconds": info.get("prior_model_seconds", 0),
                                   "reused_frames": bool(info.get("reused_frames")),
                                   "torch_peak_mib": info.get("torch_peak_mib")}
                 except (OSError, ValueError, TypeError, AttributeError):
                     pass
-        imgs = job.get("images") or []
+        imgs = job.get("images") if isinstance(job.get("images"), list) else []
+        feature_files = ["job.json", "conditioning.pt", "encode.json"]
+        if imgs:
+            feature_files += ["keyframes.pt", "keyframes.json"]
         profile = str(job.get("profile", "standard"))
         recipe = RECIPES.get(profile, RECIPES["standard"])
         try:
@@ -241,8 +260,10 @@ def scan_history(runs_dir=RUNS_DIR, limit=30):
         items.append({
             "name": folder.name,
             "can_export": all((folder / f).is_file() for f in ("latent.pt", "sample.json", "job.json")),
+            "can_variant": all((folder / f).is_file() for f in feature_files),
             "export_only": bool(job.get("source_latent")),
             "url": f"/api/video/{urllib.parse.quote(folder.name)}",
+            "thumbnail": f"/api/thumbnail/{urllib.parse.quote(folder.name)}",
             "size": job.get("size", []),
             "delivery": delivery,
             "profile": profile, "recipe": recipe.title,
@@ -346,7 +367,7 @@ class JobManager:
             raise ValueError("请先填写有效的 ComfyUI 目录和模型目录")
         payload, source = resolve_export(self.runs_dir, payload)
         recover = bool(payload.get("recover_run"))
-        comfy, models = validate_paths(comfy_str, models_str, decode_only=bool(source) and not recover)
+        comfy, models = validate_paths(comfy_str, models_str, decode_only=bool(payload.get("from_run")))
 
         w = int(payload.get("width", 1344))
         h = int(payload.get("height", 768))
@@ -424,6 +445,8 @@ class JobManager:
         ]
         if recover:
             cmd.extend(["--recover-run", str(source)])
+        elif payload.get("variant_of"):
+            cmd.extend(["--variant-of", str(source), "--seed", str(seed)])
         elif source:
             cmd.extend(["--from-run", str(source)])
         else:
@@ -594,6 +617,37 @@ class JobManager:
 
 
 HTML_PAGE = (HERE / "index.html").read_text(encoding="utf8")
+EXAMPLE = HERE / "examples" / "leaf.mp4"
+_PREVIEW_LOCK = threading.Lock()
+
+
+@lru_cache(maxsize=36)
+def _thumbnail(path, version, frames, width):
+    """Read one middle frame. Include the file version in the in-memory cache key."""
+    timecode = (frames // 2) / 24
+    scale = f"scale={width}:{width * 9 // 16}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-threads", "1", "-filter_threads", "1",
+           "-protocol_whitelist", "file", "-f", "mov", "-ss", str(timecode), "-i", str(path),
+           "-map", "0:v:0", "-frames:v", "1", "-vf", scale, "-threads", "1", "-an",
+           "-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe", "pipe:1"]
+    return subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=12)
+
+
+def thumbnail(path, *, example=False):
+    """Serialize CPU decoders to avoid contention with the local H3 worker."""
+    frames = 124 if example else 1
+    if not example:
+        try:
+            meta = path.parent / "job.json"
+            if not meta.is_symlink():
+                count = int(json.loads(meta.read_text(encoding="utf8"))["size"][2])
+                if count in ALLOWED_FRAMES:
+                    frames = count
+        except (OSError, ValueError, TypeError, KeyError, IndexError):
+            pass
+    stat = path.stat()
+    with _PREVIEW_LOCK:
+        return _thumbnail(path, (stat.st_mtime_ns, stat.st_size), frames, 960 if example else 384)
 
 
 def make_handler(manager):
@@ -626,11 +680,30 @@ def make_handler(manager):
                 return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
-            if path == "/" or path == "/index.html":
-                body = HTML_PAGE.encode("utf8")
+            if path in ("/", "/index.html", "/compare"):
+                html = HTML_PAGE
+                if path == "/compare":
+                    try:
+                        query = urllib.parse.parse_qs(parsed.query, max_num_fields=2, strict_parsing=True)
+                        names = [query[k][0] for k in ("a", "b")]
+                    except (ValueError, KeyError):
+                        self.send_error(HTTPStatus.BAD_REQUEST, "Choose two different videos")
+                        return
+                    if (names[0] == names[1] or
+                            any(not SAFE_NAME_RE.fullmatch(n) or n.startswith(".") for n in names)):
+                        self.send_error(HTTPStatus.BAD_REQUEST, "Invalid comparison")
+                        return
+                    items = {it["name"]: it for it in scan_history(manager.runs_dir, only=names)}
+                    if len(items) != 2:
+                        self.send_error(HTTPStatus.NOT_FOUND, "Video no longer available")
+                        return
+                    html = history_viewer(*(items[n] for n in names))
+                body = html.encode("utf8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "private, no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -641,25 +714,53 @@ def make_handler(manager):
                 self._send_json(HTTPStatus.OK, scan_history(manager.runs_dir))
                 return
             if path == "/api/interrupted":
-                self._send_json(HTTPStatus.OK, interrupted_runs(manager.runs_dir))
+                current = manager.snapshot()
+                active = current["run_name"] if current["status"] == "running" else None
+                self._send_json(HTTPStatus.OK, [item for item in interrupted_runs(manager.runs_dir)
+                                                if item["name"] != active])
                 return
-            if path.startswith("/api/video/"):
-                run_name = urllib.parse.unquote(path[len("/api/video/"):])
-                if not SAFE_NAME_RE.match(run_name):
+            if path in ("/api/example", "/api/example.jpg"):
+                if EXAMPLE.is_symlink() or not EXAMPLE.is_file():
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                elif path.endswith(".jpg"):
+                    self._serve_thumbnail(EXAMPLE, example=True)
+                else:
+                    self._serve_file_with_range(EXAMPLE)
+                return
+            if path.startswith(("/api/video/", "/api/thumbnail/")):
+                run_name = urllib.parse.unquote(path.split("/", 3)[-1])
+                if not SAFE_NAME_RE.fullmatch(run_name) or run_name.startswith("."):
                     self.send_error(HTTPStatus.BAD_REQUEST, "Invalid run name")
                     return
                 video = (manager.runs_dir / run_name / "video.mp4").resolve()
-                try:
-                    video.relative_to(manager.runs_dir.resolve())
-                except ValueError:
+                if video != manager.runs_dir.resolve() / run_name / "video.mp4":
                     self.send_error(HTTPStatus.FORBIDDEN)
                     return
                 if not video.is_file():
                     self.send_error(HTTPStatus.NOT_FOUND)
                     return
+                if path.startswith("/api/thumbnail/"):
+                    self._serve_thumbnail(video)
+                    return
                 self._serve_file_with_range(video)
                 return
             self.send_error(HTTPStatus.NOT_FOUND)
+
+        def _serve_thumbnail(self, path, *, example=False):
+            try:
+                buf = thumbnail(path, example=example)
+            except (OSError, subprocess.SubprocessError):
+                buf = b""
+            if not buf:
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(buf)))
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.end_headers()
+            self.wfile.write(buf)
 
         def _serve_file_with_range(self, file_path):
             size = file_path.stat().st_size
@@ -667,19 +768,29 @@ def make_handler(manager):
             range_hdr = self.headers.get("Range")
             start, end = 0, size - 1
             status = HTTPStatus.OK
-            if range_hdr and range_hdr.startswith("bytes="):
-                m = re.match(r"bytes=(\d*)-(\d*)", range_hdr)
-                if m:
-                    if m.group(1):
-                        start = int(m.group(1))
-                    if m.group(2):
-                        end = min(int(m.group(2)), size - 1)
-                    if start <= end < size:
-                        status = HTTPStatus.PARTIAL_CONTENT
+            # Browsers may request the MP4 tail before seeking. Serve suffixes
+            # from EOF. Ignore unsupported multi-range headers as a whole.
+            match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", range_hdr or "", re.I)
+            if match and any(match.groups()):
+                left, right = match.groups()
+                if left:
+                    start = int(left)
+                    if right:
+                        end = min(int(right), size - 1)
+                else:
+                    start = max(0, size - int(right))
+                if start > end:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                status = HTTPStatus.PARTIAL_CONTENT
             length = end - start + 1
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
             self.send_header("Content-Length", str(length))
             if status == HTTPStatus.PARTIAL_CONTENT:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
@@ -691,7 +802,10 @@ def make_handler(manager):
                     chunk = f.read(min(65536, remaining))
                     if not chunk:
                         break
-                    self.wfile.write(chunk)
+                    try:
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        return  # The player may seek or close while receiving an earlier range.
                     remaining -= len(chunk)
 
         def do_POST(self):

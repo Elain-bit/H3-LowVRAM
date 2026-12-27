@@ -18,6 +18,22 @@ except ImportError:
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_dense_first_key_is_shared_only_by_compatible_recipes(self):
+        job = dict(size=[1920, 1080, 124], profile="fast", seed=31, weights=run.FILES)
+        with TemporaryDirectory() as tmp:
+            def candidate(config=job, version="a", enc="text", images="images"):
+                return run.first_candidate(Path(tmp), config, {"version": version},
+                                           {"encode": enc, "keyframes": images})
+            first = candidate()
+            self.assertTrue(first["key"])
+            self.assertEqual(first, candidate(dict(job, profile="standard", crf=13)))
+            for profile in ("detail", "base"):
+                self.assertEqual(candidate(dict(job, profile=profile)), {})
+            for other in (candidate(dict(job, seed=32)), candidate(enc="other"), candidate(images="other"),
+                          candidate(dict(job, size=[1080, 1920, 124])), candidate(version="b")):
+                self.assertNotEqual(first, other)
+            self.assertFalse(run.first_candidate(None, job, {}, {}))
+
     def test_layer_progress(self):
         manager = webui.JobManager()
         manager._append_log("Running sample")
@@ -162,3 +178,50 @@ class ReplayTests(unittest.TestCase):
             result, calls, _ = self._evaluate(pause_after=2)
         self.assertEqual(calls, [1, 2, 3, 4])
         self.assertTrue(torch.equal(expected, result))
+
+    def test_cross_profile_reuse_requires_matching_tensors_and_full_attention(self):
+        cache = self.out / "cache"
+        cfg = dict(size=[1344, 768, 39], profile="fast", seed=31, weights=run.FILES)
+        args = ({}, {"encode": "test"})
+        first = run.first_candidate(cache, cfg, *args)
+        x, sigma = torch.arange(16, dtype=torch.float32), torch.tensor([1.0])
+        calls = []
+
+        def model(x, s):
+            calls.append("call")
+            return x + s
+
+        def evaluate(key, source, x=x, sigma=sigma, threshold=None, calls_so_far=0):
+            state = StepState(self.out, key*64, 4, first=source)
+            state.sparse_start = threshold
+            state.sparse_calls = calls_so_far
+            with redirect_stdout(io.StringIO()):
+                result = state.evaluate(model, x, sigma)
+            self.assertTrue(torch.equal(result, x+sigma))
+            return state
+
+        self.assertFalse(evaluate("a", first, calls_so_far=1).shared_first)
+        run.remember_first(cache, self.out, "a"*64, first)
+        self.assertEqual(run.first_candidate(cache, cfg, *args), first)
+        self.assertFalse(evaluate("b", first).shared_first)
+        run.remember_first(cache, self.out, "b"*64, first)
+        found = run.first_candidate(cache, dict(cfg, profile="standard"), *args)
+        self.assertIn("path", found)
+        state = evaluate("c", found, threshold=0.8)
+        self.assertTrue(state.metrics()["shared_first"])
+        self.assertEqual(len(calls), 2)
+        # Later steps always run the model from the requested profile.
+        state.evaluate(model, x, sigma)
+        self.assertEqual(len(calls), 3)
+        # A restart can use the ordinary private checkpoint after the shared file expires.
+        recovered = StepState(self.out, "c"*64, 4, resume=True)
+        with redirect_stdout(io.StringIO()):
+            recovered.evaluate(model, x, sigma)
+        self.assertEqual(recovered.reused, 1)
+        self.assertFalse(evaluate("d", found, x=x+1).shared_first)
+        self.assertFalse(evaluate("e", found, sigma=sigma*0.5).shared_first)
+        self.assertFalse(evaluate("f", found, threshold=1.0).shared_first)
+        self.assertFalse(evaluate("1", dict(found, key="different")).shared_first)
+        Path(found["path"]).write_bytes(b"truncated")
+        self.assertFalse(evaluate("2", found).shared_first)
+        self.assertNotIn("path", run.first_candidate(cache, cfg, *args))

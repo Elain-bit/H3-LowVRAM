@@ -67,9 +67,27 @@ Pass Chinese text directly with `--prompt` or a UTF-8 file with `--prompt-file e
 
 Use `--profile fast` only on a compatible GPU with SOL support in ComfyUI and comfy-kitchen. Sampling changes can alter motion and detail. More steps may help some shots. Override compression using `--crf 10` through `--crf 23`. Lower values typically produce larger files.
 
-The 8 GB laptop completed a 124-frame landscape full HD render with two reference images and a Chinese prompt in 68 min 26 s. Portrait output filters were tested separately. For experimental full HD, use `--size 1920x1080x124` or `--size 1080x1920x124`. The model samples on a 32-pixel grid with a short side of 1088. FFmpeg crops four pixels off both edges of that axis. Long sequences use head-wise attention and tiled MLP rows for lower peak memory. For a separate Lanczos upscale, use `--size 1344x768x124 --upscale` or the portrait equivalent. See [ComfyUI guidance on H3 resolution](https://docs.comfy.org/tutorials/video/minimax/minimax-h3) and [test notes](BENCHMARK.md).
+The 8 GB laptop completed 124-frame landscape full HD jobs using cached input features for two reference images and a Chinese prompt. Standard took 63 min 43 s and matched the original standard MP4 byte for byte. Fast took 40 min 42 s and changed some details. Portrait output filters were tested separately. For experimental full HD, use `--size 1920x1080x124` or `--size 1080x1920x124`. The model samples on a 32-pixel grid with a short side of 1088. FFmpeg crops four pixels off both edges of that axis. Long sequences use head-wise attention and tiled MLP rows for lower peak memory. For a separate Lanczos upscale, use `--size 1344x768x124 --upscale` or the portrait equivalent. See [ComfyUI guidance on H3 resolution](https://docs.comfy.org/tutorials/video/minimax/minimax-h3) and [test notes](BENCHMARK.md).
 
 Stage caching is enabled in `.cache/` by default. Set `--cache-dir` or use `--no-cache` to bypass reuse. Repeated jobs may hit all stages including the MP4. Changing just the seed resamples. Changing CRF or upscale can reuse the RGB frames straight from the VAE. The latent, RGB and MP4 caches each retain up to approximately 1 GiB. Use `--no-frame-cache` to skip raw frames. The frame cache requires 2 GiB of free space beyond the size of the new file. Hashes are checked on read. Keep all cached features, videos, local settings and `runs/.ui_uploads/` private. After changing model files or local ComfyUI code, verify the weights and use a fresh cache. Run `inspect_run.py runs/leaf` to audit a completed job locally.
+
+### Compare modes without uploading the inputs again
+
+The history action 再生成一版 keeps the prompt, images, canvas and frame count. It verifies the source job's conditioning and keyframe files. Pick another seed or profile to sample a new version.
+
+```powershell
+& $Py run.py --comfy $Comfy --models $Models --variant-of runs/leaf --profile fast --out runs/leaf_fast
+```
+
+For standard and fast runs with matching seed, weights, features, schedule and runtime, H3 can reuse a fully dense first prediction. An exact tensor and sigma check precedes reuse. Detail and base always use separate schedules. The additional cache is capped at about 256 MiB. Either `--no-step-cache` or `--no-cache` disables sharing.
+
+In the Web UI history, click 设为对照 on the reference video and 与 A 对比 on the second clip. A new tab shows both videos, seeds and sampling times.
+
+Open [compare.html](compare.html) locally. Choose 换片 for each of two local clips, then drag the divider or use side-by-side playback. The timeline assumes 24 fps. Browser seeking is approximate. For a full-resolution, frame-by-frame decode of matching output sizes and lengths, run the following command. It also writes a new offline player with relative links to both MP4s. Keep the directory structure intact.
+
+```powershell
+& $Py inspect_run.py runs/leaf runs/leaf_fast --viewer runs/compare01.html
+```
 
 ### Pause, recover and re-export
 
@@ -85,7 +103,7 @@ The sampler saves model predictions and SOL statistics inside `.h3-steps/`. It r
 & $Py run.py --comfy $Comfy --models $Models --from-run runs/park --upscale --crf 13 --out runs/park_hd
 ```
 
-Recovery uses the internal feature files once `recovery.json` exists. For interruptions during encoding, repeat the original command with `--resume` and identical input files. Re-export needs the original `job.json`, `sample.json` and `latent.pt`. It uses decoded RGB when available and falls back to the VAE. The original MP4 is untouched. The MCP tool also accepts `from_run` or `recover_run` with a local name from `h3_list_videos`. Use a new directory after software changes. Only load trusted checkpoints and your own run directories.
+Recovery uses the internal feature files once `recovery.json` exists. For interruptions during encoding, repeat the original command with `--resume` and identical input files. Re-export needs the original `job.json`, `sample.json` and `latent.pt`. It uses decoded RGB when available and falls back to the VAE. The original MP4 is untouched. The MCP tool also accepts `variant_of`, `from_run` or `recover_run` with a local name from `h3_list_videos`. Use a new directory after software changes. Only load trusted checkpoints and your own run directories.
 
 ## Image to video
 

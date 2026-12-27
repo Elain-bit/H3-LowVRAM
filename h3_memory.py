@@ -142,8 +142,10 @@ def _sparse(model, state):
     ck.sol_attn_chunked = single_pass
     sparse.h3_sparse_attention = cached
     blocks = model.model.diffusion_model.blocks
+    start = 0.2
+    state.sparse_start = float(model.get_model_object("model_sampling").percent_to_sigma(start))
     return sparse.apply_block_sparse_attention(
-        model, tau=1.0, topk_ratio=0.0, vsa=False, start_percent=0.2, end_percent=1.0,
+        model, tau=1.0, topk_ratio=0.0, vsa=False, start_percent=start, end_percent=1.0,
         min_tokens=12288, dense_blocks={0, 1, len(blocks)-2, len(blocks)-1},
         sink_conditioning="exact_kv_and_rows", extra_tokens=256, verbose=True)
 

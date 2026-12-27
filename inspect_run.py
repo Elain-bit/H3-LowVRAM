@@ -2,12 +2,15 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
+from urllib.parse import quote
 
 import numpy as np
 from PIL import Image, ImageOps
 
+from comparison import TEMPLATE, render_viewer
 from render_options import RECIPES, canvas, export_size
 from run import digest, video_check
 
@@ -67,6 +70,8 @@ def inspect(folder, references=()):
                 for key in ("steps_reused", "prior_model_seconds", "model_step_seconds", "sparse_calls"):
                     if key in data:
                         result[key] = data[key]
+                if data.get("shared_first"):
+                    result["reused"].append("dense_first")
             if stage == "decode" and data.get("reused_frames"):
                 result["reused"].append("frames")
             if stage == "decode" and result["video_sha256"] != data["sha256"]:
@@ -109,11 +114,46 @@ def compare(folders, reports):
     result = dict(input_changes=changed, same_mp4=left["video_sha256"] == right["video_sha256"],
                   different_yuv_frames=different, luma_mae=round(total / (count*luma), 6),
                   luma_psnr_db=round(10 * math.log10(255**2 / mse), 3) if mse else None)
-    if not changed and all(r["stages"].get("sample", 0) > 0 and "sample" not in r["reused"]
+    if not changed and all(r["stages"].get("sample", 0) > 0 and not {"sample", "dense_first"}.intersection(r["reused"])
                            and not r.get("steps_reused") and not r["export_only"] for r in reports):
         ratio = right["stages"]["sample"] / left["stages"]["sample"]
         result["sampling_time_change_percent"] = round(100 * (ratio - 1), 2)
     return result
+
+
+def viewer_clip(folder, target, name, info):
+    """Link local videos relative to the HTML file, without embedding absolute paths."""
+    try:
+        src = Path(os.path.relpath(folder.resolve() / "video.mp4", target.resolve().parent))
+    except ValueError as exc:
+        raise ValueError("对照页与视频需在同一盘符下才能使用相对路径") from exc
+    return {"name": name, "url": quote(src.as_posix(), safe="/.-_"), "info": info}
+
+
+def viewer_pair(folders, reports, metrics, target):
+    clips = []
+    for folder, report in zip(folders, reports):
+        name = RECIPES[report["profile"]].title + " · " + folder.name
+        label = "等比放大" if report["upscale"] else "直接生成"
+        clips.append(viewer_clip(folder, target, name, f'{label} · CRF {report["crf"]}'))
+    facts = {"文件摘要": "相同" if metrics["same_mp4"] else "不同",
+             "不同帧数": f'{metrics["different_yuv_frames"]} / {reports[0]["delivery"][2]}',
+             "亮度平均绝对差": str(metrics["luma_mae"])}
+    if "sampling_time_change_percent" in metrics:
+        facts["B 采样耗时变化"] = f'{metrics["sampling_time_change_percent"]:+.2f}%'
+    note = "统计来自全分辨率解码，亮度差按 0–255 计算。数值用于衡量差异，画面好坏请结合实际运动判断。"
+    if metrics["input_changes"]:
+        note += " 两版输入设置不同。"
+    return dict(title="生成结果对比", a=clips[0], b=clips[1], facts=facts, note=note)
+
+
+def write_viewer(target, pairs):
+    """Write a self-contained player with relative media links and no prompt data."""
+    if target.suffix.lower() != ".html" or target.is_symlink() or target.resolve() == TEMPLATE.resolve():
+        raise ValueError("请指定新的 .html 对照页文件，保留原模板")
+    page = render_viewer(pairs)
+    with target.open("x", encoding="utf8", newline="\n") as output:
+        output.write(page)
 
 
 def main():
@@ -123,7 +163,10 @@ def main():
     p.add_argument("--last-frame", type=Path)
     p.add_argument("--compare", action="store_true",
                    help="Compare two runs in order at full resolution, including every frame")
+    p.add_argument("--viewer", type=Path, help="同时生成可本地打开的双视频对照页，例如 compare01.html")
     args = p.parse_args()
+    if args.viewer:
+        args.compare = True
     if args.last_frame and not args.first_frame:
         p.error("--last-frame requires --first-frame")
     refs = [x for x in (args.first_frame, args.last_frame) if x]
@@ -131,6 +174,11 @@ def main():
         p.error("--compare requires exactly two run directories")
     reports = [inspect(folder, refs) for folder in args.runs]
     output = dict(runs=reports, comparison=compare(args.runs, reports)) if args.compare else reports
+    if args.viewer:
+        try:
+            write_viewer(args.viewer, [viewer_pair(args.runs, reports, output["comparison"], args.viewer)])
+        except (ValueError, OSError) as exc:
+            p.error(str(exc))
     print(json.dumps(output, ensure_ascii=False, indent=2))
 
 

@@ -66,7 +66,7 @@ def render_flags(options):
     if options.get("upscale", False):
         export_size((int(options.get("width", 1344)), int(options.get("height", 768)), 124), True)
         flags.append("--upscale")
-    elif options.get("from_run"):
+    elif options.get("from_run") or options.get("variant_of"):
         flags.append("--no-upscale")
     if not options.get("cache_frames", True):
         flags.append("--no-frame-cache")

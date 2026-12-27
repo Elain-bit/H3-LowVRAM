@@ -172,7 +172,7 @@ class MCPJobRunner:
             raise ValueError("ComfyUI or models directory is not configured")
         args, source = h3_web.resolve_export(self.runs_dir, args)
         recover = bool(args.get("recover_run"))
-        comfy, models = h3_web.validate_paths(self.comfy, self.models, decode_only=bool(source) and not recover)
+        comfy, models = h3_web.validate_paths(self.comfy, self.models, decode_only=bool(args.get("from_run")))
 
         width = int(args.get("width", 1344))
         height = int(args.get("height", 768))
@@ -251,6 +251,8 @@ class MCPJobRunner:
         ]
         if recover:
             cmd.extend(["--recover-run", str(source)])
+        elif args.get("variant_of"):
+            cmd.extend(["--variant-of", str(source), "--seed", str(seed)])
         elif source:
             cmd.extend(["--from-run", str(source)])
         else:
@@ -389,6 +391,7 @@ class MCPJobRunner:
                 "delivery": it["delivery"],
                 "profile": it["profile"],
                 "can_export": it["can_export"],
+                "can_variant": it["can_variant"],
                 "crf": it["crf"],
                 "upscale": it["upscale"],
                 "seed": it["seed"],
@@ -448,6 +451,7 @@ TOOLS = [
                 "cache_frames": {"type": "boolean", "description": "Keep up to 1 GiB of recent raw frames for lossless re-export.", "default": True},
                 "from_run": {"type": "string", "description": "Name of a local run to re-export. Omit all input, size, seed and profile fields. Only export options can change."},
                 "recover_run": {"type": "string", "description": "Resume an interrupted run in place by name from h3_list_videos. Do not supply generation or export parameters."},
+                "variant_of": {"type": "string", "description": "Reuse the original prompt and image features from a local run. Change seed or profile without uploading images. Omit prompt, images, size and encode_device."},
                 "out_name": {"type": "string", "description": "Optional safe folder name under runs/ (auto-generated if omitted)."},
                 "wait_seconds": {"type": "number", "description": "Optional seconds (0..300) to wait before returning initial status. Default 0 (return immediately).", "default": 0},
             },

@@ -11,7 +11,7 @@ from unittest.mock import patch
 import numpy as np
 
 import run
-from inspect_run import compare, inspect
+from inspect_run import compare, inspect, viewer_pair, write_viewer
 from render_options import render_flags
 from video_export import ffmpeg_args, frame_bytes, frame_sink, frame_spool
 import webui
@@ -96,6 +96,18 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(diff["different_yuv_frames"], 0)
         self.assertEqual(diff["luma_mae"], 0)
         self.assertNotIn("sampling_time_change_percent", diff)
+        viewer = self.root / "check.html"
+        pair = viewer_pair([warm, fresh], reports, diff, viewer)
+        self.assertEqual(pair["a"]["url"], "runs/resized/video.mp4")
+        pair["title"] = "测试</script><script>alert(1)</script>"
+        write_viewer(viewer, [pair])
+        html = viewer.read_text(encoding="utf8")
+        self.assertNotIn(self.cfg["prompt"], html)
+        self.assertNotIn(str(self.root), html)
+        self.assertNotIn(pair["title"], html)
+        self.assertIn("runs/resized/video.mp4", html)
+        with self.assertRaises(FileExistsError):
+            write_viewer(viewer, [pair])
         with self.assertRaises(ValueError):
             compare([cold, warm], [inspect(cold), reports[0]])
         compressed = self.invoke("more-compression", "--upscale", "--crf", "23")

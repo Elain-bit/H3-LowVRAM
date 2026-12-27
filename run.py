@@ -14,7 +14,7 @@ from importlib import metadata
 
 from render_options import RECIPES, FULL_HD, canvas, default_prompt, export_size
 from video_export import export_cached, frame_bytes, frame_spool
-from step_state import PAUSED, PAUSE_REQUEST, release_steps, write_json
+from step_state import PAUSED, PAUSE_REQUEST, release_steps, step_paths, write_json
 
 HERE = Path(__file__).resolve().parent
 FILES = json.loads((HERE / "models.json").read_text())
@@ -130,6 +130,10 @@ def runtime_id(app, models):
             packages[name] = None
     stamps = {}
     paths = {"nodes": app / "nodes.py", "ffmpeg": Path(shutil.which("ffmpeg") or "ffmpeg")}
+    for name in ("comfy/ldm/minimax/model.py", "comfy/samplers.py", "comfy/k_diffusion/sampling.py",
+                 "comfy_extras/nodes_sparse_attention.py", "comfy_extras/nodes_custom_sampler.py",
+                 "comfy_extras/nodes_minimax_h3.py"):
+        paths[name] = app / name
     paths.update({name: models / item["path"] for name, item in FILES.items()})
     for name, path in paths.items():
         if path.is_file():
@@ -164,7 +168,7 @@ def gpu_slot(folder):
 def validated_entry(cache_dir, stage, key, suffix):
     entry = cache_dir / stage / f"{key}{suffix}"
     meta_path = cache_dir / stage / f"{key}.json"
-    if not (entry.is_file() and meta_path.is_file()):
+    if entry.is_symlink() or meta_path.is_symlink() or not (entry.is_file() and meta_path.is_file()):
         return None
     try:
         meta = json.loads(meta_path.read_text(encoding="utf8"))
@@ -220,16 +224,47 @@ def cache_store(cache_dir, stage, key, src, sha256):
     tmp_meta = bucket / f"{key}.json.tmp"
     tmp_meta.write_text(json.dumps(meta, indent=2), encoding="utf8")
     tmp_meta.replace(meta_path)
-    if stage in ("sample", "decode", "frames"):
+    if stage in ("sample", "decode", "frames", "dense_first"):
         # Bound only the new ephemeral copies. Never touch run directories.
         files = [p for p in bucket.glob("*" + src.suffix) if re.fullmatch("[0-9a-f]{64}", p.stem)
                  and p.with_suffix(".json").is_file()]
         total = 0
+        limit = 256 * 1024**2 if stage == "dense_first" else 1024**3
         for p in sorted(files, key=lambda x: x.stat().st_mtime_ns, reverse=True):
             total += p.stat().st_size
-            if total > 1024**3:
+            if total > limit:
                 p.unlink(missing_ok=True)
                 p.with_suffix(".json").unlink(missing_ok=True)
+
+
+def first_candidate(cache_dir, config, runtime, inputs):
+    """Dense and SOL jobs have the same first sigma, weights and schedule."""
+    profile = config.get("profile", "standard")
+    recipe = RECIPES[profile]
+    if (cache_dir is None or profile not in ("fast", "standard")
+            or (recipe.steps, recipe.lora) != (4, 1.0)):
+        return {}
+    key = render_key("sample", dict(config, profile="standard"), runtime, inputs)
+    hit = validated_entry(cache_dir, "dense_first", key, ".pt")
+    if not hit:
+        return {"key": key}
+    return {"key": key, "path": str(hit[0]), "sha256": hit[1]}
+
+
+def remember_first(cache_dir, out, step_key, candidate):
+    if not candidate:
+        return
+    try:
+        data, info = step_paths(out, step_key, 1)
+        if not info.is_file() or not data.is_file() or info.is_symlink() or data.is_symlink():
+            return
+        meta = json.loads(info.read_text(encoding="utf8"))
+        if (meta.get("dense_key") != candidate["key"] or meta["step"] != 1 or meta["key"] != step_key
+                or meta["sha256"] == candidate.get("sha256") or digest(data) != meta["sha256"]):
+            return
+        cache_store(cache_dir, "dense_first", candidate["key"], data, meta["sha256"])
+    except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+        print(f"跳过首步共享，采样结果已保留。{exc}", flush=True)
 
 
 def export_source(folder):
@@ -257,29 +292,51 @@ def export_source(folder):
     return cfg, info["sha256"]
 
 
-def recovery_source(folder):
-    """Use only verified local input tensors for a job interrupted after encoding."""
+def input_source(folder, *, require_manifest=False):
+    """Verify the original features before a variant or in-place recovery."""
     try:
         job = folder / "job.json"
-        manifest = json.loads((folder / "recovery.json").read_text(encoding="utf8"))
-        if digest(job) != manifest["job"]:
-            raise ValueError("原任务参数已修改")
+        sidecar = folder / "recovery.json"
+        if job.is_symlink() or sidecar.is_symlink():
+            raise ValueError("不能使用链接的任务文件")
+        manifest = None
+        if require_manifest or sidecar.exists():
+            manifest = json.loads(sidecar.read_text(encoding="utf8"))
+            if digest(job) != manifest["job"]:
+                raise ValueError("原任务参数已修改")
         cfg = json.loads(job.read_text(encoding="utf8"))
         if cfg["pipeline"] != 1 or cfg["weights"] != FILES or cfg.get("profile", "standard") not in RECIPES:
             raise ValueError("模型或任务版本已改变")
+        if (not isinstance(cfg["prompt"], str) or not cfg["prompt"].strip()
+                or type(cfg["seed"]) is not int or not 0 <= cfg["seed"] < 2**64
+                or cfg.get("encode_device", "gpu") not in ("gpu", "cpu")
+                or not 10 <= int(cfg.get("crf", 16)) <= 23 or cfg.get("source_latent")):
+            raise ValueError("原任务参数无效，或只保留了重新导出的副本")
+        images = cfg.get("images", [])
+        if (not isinstance(images, list) or len(images) > 2
+                or any(not re.fullmatch("[0-9a-f]{64}", item) for item in images)):
+            raise ValueError("原任务图片记录无效")
         if list(parse_size("x".join(map(str, cfg["size"])))) != cfg["size"]:
             raise ValueError("尺寸无效")
+        inputs = {}
         for stage, filename in [("encode", "conditioning.pt"), ("keyframes", "keyframes.pt")]:
             if stage == "keyframes" and not cfg.get("images"):
                 continue
             path = folder / filename
-            if path.is_symlink() or digest(path) != manifest[stage]:
+            record = folder / f"{stage}.json"
+            if path.is_symlink() or record.is_symlink() or path.resolve().parent != folder.resolve():
+                raise ValueError("输入特征路径无效")
+            expected = json.loads(record.read_text(encoding="utf8"))["sha256"]
+            if digest(path) != expected or (manifest is not None and expected != manifest[stage]):
                 raise ValueError("输入特征已改变")
-            if json.loads((folder / f"{stage}.json").read_text(encoding="utf8"))["sha256"] != manifest[stage]:
-                raise ValueError("输入特征记录已改变")
-        return cfg
+            inputs[stage] = expected
+        return cfg, inputs
     except (OSError, KeyError, TypeError, ValueError, AttributeError, argparse.ArgumentTypeError) as exc:
-        raise ValueError(f"不能从此任务续跑。{exc}") from exc
+        raise ValueError(f"不能复用此任务的输入。{exc}") from exc
+
+
+def recovery_source(folder):
+    return input_source(folder, require_manifest=True)[0]
 
 
 def clear_completed_steps(out, step_key, steps):
@@ -305,6 +362,7 @@ def main():
     previous = p.add_mutually_exclusive_group()
     previous.add_argument("--from-run", type=Path, help="从已有任务目录读取采样结果，仅重新导出")
     previous.add_argument("--recover-run", type=Path, help="在中断的任务目录中继续采样或解码，沿用原参数")
+    previous.add_argument("--variant-of", type=Path, help="复用历史任务的图文特征，另存不同模式或种子的版本")
     p.add_argument("--first-frame", type=Path, help="Starting image (PNG, JPEG or WebP)")
     p.add_argument("--last-frame", type=Path, help="Ending image, requires --first-frame")
     p.add_argument("--size", type=parse_size, help="宽x高x帧数，默认 320x192x5")
@@ -326,12 +384,18 @@ def main():
                    help="本次新计算完第 N 步并写入断点后暂停，使用 --recover-run 继续")
     args = p.parse_args()
     source = None
-    if args.from_run or args.recover_run:
-        if any(x is not None for x in (args.seed, args.profile, args.prompt, args.prompt_file,
-                                        args.first_frame, args.last_frame, args.size, args.encode_device)):
-            p.error("恢复与重新导出均沿用原采样参数。要改变画面，请启动新的生成任务。")
+    if args.from_run or args.recover_run or args.variant_of:
+        if any(x is not None for x in (args.prompt, args.prompt_file, args.first_frame,
+                                        args.last_frame, args.size, args.encode_device)):
+            p.error("复用历史任务时，不能更换提示词、图片、尺寸或编码设备。")
+        if not args.variant_of and (args.seed is not None or args.profile is not None):
+            p.error("更换种子或采样模式请使用 --variant-of")
         try:
-            if args.recover_run:
+            if args.variant_of:
+                if args.variant_of.resolve() == args.out.resolve():
+                    p.error("新版本需要独立的输出目录")
+                source, args.feature_hashes = input_source(args.variant_of.resolve())
+            elif args.recover_run:
                 if args.crf is not None or args.upscale is not None:
                     p.error("续跑不能更换导出参数，完成后可以重新导出")
                 args.out = args.recover_run.resolve()
@@ -342,9 +406,10 @@ def main():
         except ValueError as exc:
             p.error(str(exc))
         args.size = tuple(source["size"])
-        args.profile = source.get("profile", "standard")
+        args.profile = args.profile or source.get("profile", "standard")
         args.prompt = source["prompt"]
-        args.seed = int(source["seed"])
+        if args.seed is None:
+            args.seed = int(source["seed"])
         args.encode_device = source.get("encode_device", "gpu")
         if args.upscale is None:
             args.upscale = bool(source.get("upscale"))
@@ -411,6 +476,9 @@ def main():
     if inputs:
         config["images"] = [digest(path) for path in inputs]
         stages.insert(1, ("keyframes", "keyframes.pt"))
+    if args.variant_of and source.get("images"):
+        config["images"] = source["images"]
+        stages.insert(1, ("keyframes", "keyframes.pt"))
     if args.recover_run:
         config = source
         if config.get("images"):
@@ -455,17 +523,20 @@ def execute(args, app, models, out, config, stages, inputs, p):
         if args.recover_run and stage in ("encode", "keyframes"):
             p.error("输入特征不完整，无法继续此任务。请使用原输入并指定 --resume。")
         start = time.monotonic()
-        if stage == "sample" and args.from_run:
+        first = {}
+        if (stage == "sample" and args.from_run) or (args.variant_of and stage in args.feature_hashes):
+            src = args.from_run if args.from_run else args.variant_of
+            expected = args.source_sha if args.from_run else args.feature_hashes[stage]
             tmp = artifact.with_suffix(".pt.tmp")
-            shutil.copyfile(args.from_run / "latent.pt", tmp)
-            if digest(tmp) != args.source_sha:
+            shutil.copyfile(src / filename, tmp)
+            if digest(tmp) != expected:
                 tmp.unlink(missing_ok=True)
-                raise RuntimeError("原采样文件在复制期间发生变化")
+                raise RuntimeError("原任务文件在复制期间发生变化")
             tmp.replace(artifact)
-            inputs_sha[stage] = args.source_sha
-            stats = dict(seconds=round(time.monotonic() - start, 2), sha256=args.source_sha,
+            inputs_sha[stage] = expected
+            stats = dict(seconds=round(time.monotonic() - start, 2), sha256=expected,
                          cached=True, source="run")
-            record.write_text(json.dumps(stats, indent=2))
+            write_json(record, stats)
             print("Cache hit", stage, stats, flush=True)
             continue
         ckey = cache_key(stage, config, cver) if cache_dir is not None else None
@@ -487,6 +558,8 @@ def execute(args, app, models, out, config, stages, inputs, p):
                     clear_completed_steps(out, step_key, recipe.steps)
                 print("Cache hit", stage, stats, flush=True)
                 continue
+        if stage == "sample" and not args.no_step_cache:
+            first = first_candidate(cache_dir, config, runtime, inputs_sha)
         if stage == "encode" and args.encode_device == "gpu":
             mem_args = ["--reserve-vram", ENCODE_RESERVE_VRAM]
         elif stage in ("decode", "keyframes"):
@@ -502,6 +575,7 @@ def execute(args, app, models, out, config, stages, inputs, p):
                    PYTORCH_CUDA_ALLOC_CONF="backend:cudaMallocAsync", H3_FRAME_SPOOL="",
                    H3_STEP_KEY=step_key if stage == "sample" and not args.no_step_cache else "",
                    H3_PAUSE_AFTER=str(args.pause_after_step or 0),
+                   H3_FIRST=json.dumps(first),
                    H3_RESUME="1" if args.resume else "0")
         metrics_path = out / (stage + ".metrics.json")
         metrics_path.unlink(missing_ok=True)
@@ -547,11 +621,12 @@ def execute(args, app, models, out, config, stages, inputs, p):
         if metrics_path.is_file():
             metrics = json.loads(metrics_path.read_text(encoding="utf8"))
             for metric in ("worker_seconds", "torch_peak_mib", "model_step_seconds",
-                           "steps_reused", "prior_model_seconds", "sparse_calls"):
+                           "steps_reused", "prior_model_seconds", "sparse_calls", "shared_first"):
                 if metric in metrics:
                     stats[metric] = metrics[metric]
         write_json(record, stats)
         if stage == "sample":
+            remember_first(cache_dir, out, step_key, first)
             clear_completed_steps(out, step_key, recipe.steps)
             if (out / PAUSE_REQUEST).is_file():
                 (out / PAUSE_REQUEST).unlink()

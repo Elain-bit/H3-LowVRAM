@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>逐帧对比 · H3-LowVRAM</title>
+<style>
+*{box-sizing:border-box}
+:root{--a:#95f0ce;--b:#ffbc86;--fg:#ebeef0;--muted:#a1adb9;--line:#333d47}
+body{margin:0;background:#0d1115;color:var(--fg);font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif}
+main{width:min(1190px,95%);margin:auto;padding:20px 0 30px}
+header,.toolbar,.transport,.options,.clip{display:flex;align-items:center;gap:10px}
+header{padding-bottom:13px;border-bottom:1px solid var(--line);color:var(--muted);font-size:13px}
+.brand{font-weight:700;color:var(--a);letter-spacing:1px}
+header span:last-child{margin-left:auto}
+.toolbar{justify-content:space-between;flex-wrap:wrap;margin:17px 0 14px}
+h1{font-size:22px;line-height:1.2;margin:0}
+.options{flex-wrap:wrap}
+select,button,.pick{background:#192129;color:inherit;font:inherit;border:1px solid #35414b;border-radius:8px;padding:7px 12px;cursor:pointer}
+select{max-width:86vw}
+button:hover,.pick:hover,select:hover{border-color:var(--a)}
+button:disabled{opacity:.5;cursor:default}
+button[aria-pressed=true],#play{background:var(--a);color:#0c211c;font-weight:600;border-color:transparent}
+button:focus-visible,input:focus-visible,select:focus-visible,.pick:focus-within{outline:2px solid var(--a);outline-offset:3px}
+.clips{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin-bottom:10px}
+.clip{min-width:0}
+.letter{display:grid;place-items:center;border:1px solid;border-radius:7px;font-weight:700;width:29px;height:29px;flex-shrink:0}
+.left{color:var(--a)}.right{color:var(--b)}
+.label{flex:1;min-width:0}
+.label strong,.label small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.label small,.hint{font-size:12px;color:var(--muted)}
+.pick{position:relative;font-size:13px;white-space:nowrap}
+.pick input{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%}
+#stage{--split:50%;position:relative;display:grid;grid-template-columns:1fr;isolation:isolate;height:min(58vh,660px);min-height:240px;border-radius:11px;background:#030608;overflow:hidden}
+video{height:100%;width:100%;min-width:0;min-height:0;object-fit:contain;position:absolute;inset:0}
+#va{z-index:1;clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+#vb{z-index:0}
+#seam{position:absolute;left:var(--split);top:0;bottom:0;z-index:2;width:2px;background:white;box-shadow:0 0 5px #0005;transform:translateX(-50%);pointer-events:none}
+#seam:after{content:"◂  ▸";font-size:17px;white-space:pre;position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);border:1px solid #fffe;color:white;border-radius:24px;background:#111b;line-height:34px;padding:0 7px}
+#wipe{position:absolute;inset:0;z-index:3;width:100%;height:100%;margin:0;opacity:0;cursor:ew-resize;touch-action:pan-y}
+#stage:focus-within{outline:2px solid var(--a)}
+#pending{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);border-radius:20px;background:#101820dd;color:#eee;font-size:13px;white-space:nowrap;padding:5px 12px;pointer-events:none;z-index:4}
+#pending:empty{display:none}
+#stage.side{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;height:min(43vh,420px)}
+#stage.side video{position:static;clip-path:none}
+#stage.side #seam,#stage.side #wipe{display:none}
+#stage.portrait.side{height:min(65vh,720px)}
+.transport{margin:12px 0;flex-wrap:wrap}
+#line{flex:1;min-width:130px;margin:0 6px;accent-color:var(--a);cursor:pointer}
+#position{min-width:119px;font-variant-numeric:tabular-nums;text-align:center}
+#why{margin:6px 0 9px;color:#bec9d1}
+#notice{margin:0;color:#ffd1a9}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin:13px 0 0}
+.facts div{padding:10px 14px;border:1px solid var(--line);border-radius:9px;background:#151b21}
+.facts dt{color:var(--muted);font-size:12px}
+.facts dd{font-size:19px;font-weight:600;margin:3px 0 0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+footer{margin-top:15px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px}
+@media(max-width:700px){
+main{width:94%;padding:12px 0}header{font-size:11px}h1{font-size:19px}
+.toolbar{gap:12px;margin:13px 0}.clips{grid-template-columns:1fr;gap:8px}
+.label strong{font-size:13px}.label small{font-size:11px}
+select,button,.pick{padding:6px 9px;font-size:13px}.options{gap:6px}
+#stage,#stage.side{height:45vw;min-height:170px}#stage.portrait{height:52vh}
+#line{order:-1;flex-basis:100%;margin:0 0 4px}.transport{gap:7px}#position{min-width:0;flex:1;font-size:12px}
+.facts{grid-template-columns:1fr 1fr}.facts dd{font-size:16px}
+}
+</style>
+</head>
+<body>
+<main>
+  <header><span class="brand">H3-LowVRAM</span><span>逐帧对比</span><span>本机播放 · 24 fps</span></header>
+  <div class="toolbar">
+    <h1 id="title">视频对比</h1>
+    <div class="options">
+      <select id="pairs" aria-label="对比项目"></select>
+      <button id="sliding" aria-pressed="true">分界线</button>
+      <button id="side" aria-pressed="false">并排</button>
+    </div>
+  </div>
+  <div class="clips">
+    <div class="clip">
+      <span class="letter left">A</span><div class="label"><strong id="nameA"></strong><small id="infoA"></small></div>
+      <label class="pick">换片<input id="openA" type="file" accept="video/mp4,video/webm" aria-label="选择左侧视频"></label>
+    </div>
+    <div class="clip">
+      <span class="letter right">B</span><div class="label"><strong id="nameB"></strong><small id="infoB"></small></div>
+      <label class="pick">换片<input id="openB" type="file" accept="video/mp4,video/webm" aria-label="选择右侧视频"></label>
+    </div>
+  </div>
+  <div id="stage">
+    <video id="va" muted playsinline preload="auto" aria-label="左侧 A"></video>
+    <video id="vb" muted playsinline preload="auto" aria-label="右侧 B"></video>
+    <div id="seam"></div>
+    <div role="status" id="pending"></div>
+    <input type="range" min="0" max="100" value="50" step="0.1" id="wipe" aria-label="左右分界位置">
+  </div>
+  <div class="transport">
+    <button id="play" disabled>播放</button>
+    <button id="prev" disabled aria-label="上一帧">−1 帧</button>
+    <button id="next" disabled aria-label="下一帧">+1 帧</button>
+    <input type="range" min="0" max="0" value="0" step="1" id="line" aria-label="跳到指定帧" disabled>
+    <output for="line" id="position">读取视频中</output>
+    <select id="rate" aria-label="播放速度">
+      <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
+    </select>
+  </div>
+  <p role="alert" id="notice"></p>
+  <p id="why"></p>
+  <dl class="facts" id="facts"></dl>
+  <footer class="hint"><span>拖动分界线看左右细节 · 空格播放或暂停 · ← → 逐帧</span><span>AI 生成样片 · Powered by MiniMax H3</span></footer>
+</main>
+<script id="data" type="application/json">[{"title":"首图与首尾双图","a":{"name":"只提供首图","url":"examples/first-only.mp4","info":"单首图引导"},"b":{"name":"提供首尾图","url":"examples/first-last.mp4","info":"相同首图、提示词与种子"},"note":"拖到最后一帧，比较叶片的位置和形状。两份视频都使用模型生成的画面。可用「换片」打开自己的 24 fps 视频。","facts":{"采样画幅":"512 × 288","种子":"31","帧数":"39","采样步数":"4"}}]</script>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const pairs = JSON.parse(el("data").textContent);
+const a = el("va"), b = el("vb"), tracks = [a,b], fps = 24;
+const urls = {};
+let frame = 0, count = 0, active = false, raf = 0, revision = 0, waitId = 0;
+function buffering() {
+  clearTimeout(waitId);
+  const waiting=tracks.some(t=>t.seeking || t.readyState<2);
+  if (!waiting || tracks.some(t=>t.error)) {
+    el("pending").textContent="";
+    return;
+  }
+  waitId=setTimeout(()=>{
+    if(tracks.some(t=>t.seeking || t.readyState<2)) {
+      el("pending").textContent=count?"正在同步两侧画面…":"正在读取本机视频…";
+    }
+  },250);
+}
+function facts(values = {}) {
+  el("facts").replaceChildren();
+  for (const [key,value] of Object.entries(values)) {
+    const box=document.createElement("div"), dt=document.createElement("dt"), dd=document.createElement("dd");
+    dt.textContent=key; dd.textContent=value; box.append(dt,dd); el("facts").append(box);
+  }
+}
+function controls(enabled) {
+  for (const id of ["play","prev","next","line"]) el(id).disabled=!enabled;
+}
+function showFrame(index) {
+  frame=Math.min(Math.max(0,index),count-1);
+  el("line").value=frame;
+  el("position").textContent=(frame+1)+" / "+count+" 帧 · "+(frame/fps).toFixed(2)+"s";
+}
+function pause() {
+  revision++; active=false; cancelAnimationFrame(raf);
+  for(const video of tracks) video.pause();
+  el("play").textContent="播放";
+}
+function seek(index) {
+  if (!count) return;
+  pause();
+  showFrame(index);
+  for(const video of tracks) video.currentTime=(frame+0.15)/fps;
+  buffering();
+}
+function tick() {
+  if (!active) return;
+  if (a.ended || b.ended || a.currentTime>=count/fps) {seek(count-1);return;}
+  if (Math.abs(a.currentTime-b.currentTime) > 1.5/fps && !b.seeking) b.currentTime=a.currentTime;
+  showFrame(Math.floor(a.currentTime*fps));
+  raf=requestAnimationFrame(tick);
+}
+async function toggle() {
+  if (!count) return;
+  if (active) {seek(frame);return;}
+  if (frame===count-1) seek(0);
+  const id=++revision;
+  active=true; el("play").textContent="暂停";
+  try {
+    await Promise.all(tracks.map(t => t.play()));
+    if (id===revision) tick();
+  } catch (error) {
+    if (id!==revision) return;
+    pause(); el("notice").textContent="无法同时播放，请检查两个视频是否可用。";
+  }
+}
+function ready() {
+  if (count || !tracks.every(t=>!t.error && t.readyState>=2 && Number.isFinite(t.duration) && t.duration>0)) return;
+  count=Math.round(Math.min(a.duration,b.duration)*fps);
+  if (count<1) return;
+  el("line").max=count-1;
+  el("stage").classList.toggle("portrait",a.videoWidth<a.videoHeight);
+  el("notice").textContent=Math.abs(a.duration-b.duration)>0.5/fps?"两段视频时长不同，仅对比共同部分。":"";
+  if (a.videoWidth*b.videoHeight!==b.videoWidth*a.videoHeight) {
+    setSide(true);
+    el("notice").textContent+=" 画幅比例不同，已切换为并排。";
+  }
+  for(const [i,s] of ["A","B"].entries()){
+    const video=tracks[i], node=el("info"+s);
+    node.textContent=[video.videoWidth+" × "+video.videoHeight, node.dataset.info].filter(Boolean).join(" · ");
+    video.playbackRate=Number(el("rate").value);
+  }
+  controls(true);seek(0);
+}
+function change(s,source,blob=false) {
+  pause(); controls(false); count=0;
+  el("position").textContent="读取视频中";
+  const video=s==="A"?a:b;
+  if(urls[s]) URL.revokeObjectURL(urls[s]);
+  urls[s]=blob?source.url:null;
+  el("name"+s).textContent=source.name; el("info"+s).dataset.info=source.info||"";
+  el("info"+s).textContent=source.info||"";
+  el("line").value=0;el("line").max=0;
+  el("notice").textContent="";
+  video.src=source.url;video.load();buffering();
+}
+function select(index) {
+  const item=pairs[index];
+  el("title").textContent=item.title;el("notice").textContent="";
+  el("why").textContent=item.note;facts(item.facts);
+  change("A",item.a);change("B",item.b);
+  el("pairs").value=String(index);
+}
+function setSide(side) {
+  el("stage").classList.toggle("side",side);
+  el("side").setAttribute("aria-pressed",String(side)); el("sliding").setAttribute("aria-pressed",String(!side));
+}
+for (const [i,s] of ["A","B"].entries()) {
+  tracks[i].addEventListener("loadeddata",ready);
+  for(const name of ["seeked","seeking","waiting","canplay","playing","loadeddata","error"]) {
+    tracks[i].addEventListener(name,buffering);
+  }
+  tracks[i].addEventListener("error",()=>{
+    pause();controls(false);count=0;el("position").textContent="待选择";
+    el("notice").textContent="无法读取 "+s+" 侧视频。请保留相对目录结构，或点「换片」选择本机文件。";
+  });
+  el("open"+s).onchange=event=>{
+    const file=event.target.files[0];if(!file)return;
+    change(s,{name:file.name,url:URL.createObjectURL(file)},true);event.target.value="";
+    el("title").textContent="本机视频对比";el("pairs").value="";facts();
+    el("why").textContent="按 H3 输出的 24 fps 定位。换片后已隐藏原样片的实测数据。";
+  };
+}
+el("pairs").add(new Option("选择样片组合",""));
+el("pairs").options[0].disabled=true;
+pairs.forEach((item,i)=>el("pairs").add(new Option(item.title,String(i))));
+el("pairs").onchange=e=>select(Number(e.target.value));
+el("wipe").oninput=e=>el("stage").style.setProperty("--split",e.target.value+"%");
+el("side").onclick=()=>setSide(true);
+el("sliding").onclick=()=>setSide(false);
+el("line").oninput=e=>seek(Number(e.target.value));
+el("play").onclick=toggle;
+el("prev").onclick=()=>seek(frame-1);el("next").onclick=()=>seek(frame+1);
+el("rate").onchange=e=>{for(const t of tracks)t.playbackRate=Number(e.target.value);};
+document.addEventListener("keydown",e=>{
+  if (e.ctrlKey || e.altKey || e.metaKey || e.target.matches("select,input") || !count) return;
+  if (e.key===" " && !e.target.matches("button")) {e.preventDefault();toggle();}
+  if (e.key==="ArrowLeft" || e.key==="ArrowRight") {e.preventDefault();seek(frame+(e.key==="ArrowLeft"?-1:1));}
+});
+select(0);
+</script>
+</body>
+</html>

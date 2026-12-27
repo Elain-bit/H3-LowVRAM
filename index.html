@@ -92,6 +92,8 @@
   .dropzone img {
     position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
   }
+  .dropzone:not(.has-img) img { display: none; }
+  .dropzone:focus-visible, .hist-item button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .dropzone .placeholder { font-size: 13px; color: var(--muted); line-height: 1.5; }
   .dropzone .placeholder strong { display: block; color: var(--text); margin-bottom: 4px; }
   .dropzone .clear-btn {
@@ -167,7 +169,7 @@
     aspect-ratio: 16 / 9; display: flex; align-items: center; justify-content: center;
     overflow: hidden; position: relative;
   }
-  .video-box video { width: 100%; height: 100%; object-fit: contain; display: none; }
+  .video-box video { width: 100%; height: 100%; object-fit: contain; display: block; }
   .video-empty { color: var(--muted); font-size: 14px; text-align: center; padding: 20px; }
   .video-bar {
     display: flex; align-items: center; justify-content: space-between;
@@ -206,19 +208,38 @@
   }
 
   .history-grid {
-    display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-    gap: 10px; max-height: 260px; overflow: auto;
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%,284px), 1fr));
+    gap: 12px; max-height: 425px; overflow: auto;
   }
   .hist-item {
     background: var(--panel2); border: 1px solid var(--border); border-radius: 10px;
-    padding: 10px; cursor: pointer; transition: border-color .15s;
+    padding: 11px; cursor: pointer; transition: border-color .15s;
+    min-width: 0; display: flex; flex-direction: column;
   }
-  .hist-item:hover { border-color: var(--accent); }
-  .hist-item .h-top { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px; }
+  .hist-item:hover, .hist-item.reference { border-color: var(--accent); }
+  .hist-item.reference .compare-btn, .hist-item .compare-btn.link { color: var(--accent); border-color: var(--accent); }
+  #compareHint { font-size: 12px; color: var(--muted); margin: 0 0 10px; overflow-wrap:anywhere; }
+  #compareCancel { margin: 0 0 0 8px; } #compareHint[hidden] {display:none;}
+  .hist-item .h-top { display: flex; gap: 8px; justify-content: space-between; font-size: 13px; margin-bottom: 4px; }
+  .hist-item .h-mode { white-space: nowrap; }
+  .hist-item .h-preview {
+    display: grid; place-items: center; position: relative; width: 100%; padding: 0;
+    aspect-ratio: 16 / 9; background: #080d15; margin-bottom: 10px;
+    overflow: hidden; border: none; border-radius: 7px; cursor: pointer;
+  }
+  .h-preview img { width: 100%; height: 100%; position: absolute; object-fit: contain; inset: 0; }
+  .h-preview .play {
+    display: grid; place-items: center; width: 36px; height: 36px; padding-left: 2px;
+    border-radius: 50%; color: #fff; background: #080d16ab; font-size: 15px;
+    position: relative; border: 1px solid #ffffff75;
+  }
+  .h-preview:hover .play { background: #0079b5e3; }
+  .hist-item .h-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto; padding-top: 10px; }
+  .hist-item .h-actions .chip { margin: 0; flex: 1 1 auto; padding: 7px 6px; }
   .hist-item .h-name { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .hist-item .h-meta { font-size: 11px; color: var(--muted); }
+  .hist-item .h-meta { font-size: 12px; color: var(--muted); line-height: 1.55; text-wrap: pretty; }
   .hist-item .h-prompt {
-    font-size: 11px; color: #9db2ce; margin-top: 5px;
+    font-size: 12px; color: #b6c6db; margin-top: 5px; overflow-wrap: anywhere; line-height: 1.5;
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   }
   html { color-scheme: dark; scroll-padding: 82px 0 100px; }
@@ -268,10 +289,11 @@
   .export h2 { font-size: 19px; margin: 0 0 6px; }
   .export .export-buttons { display: flex; gap: 12px; margin-top: 20px; }
   .export .chip { padding: 10px 16px; }
+  #variantForm .presets { margin-top: 10px; }
   .export p { overflow-wrap: anywhere; }
   .export input[type=range] { width: 100%; accent-color: var(--accent); }
   .export output { color: var(--accent); font-weight: 700; }
-  .export #exportError { color: var(--danger); }
+  .export [role=alert] { color: var(--danger); }
   .export-btn { margin: 8px 0 0 6px; }
   .chip:disabled { opacity: .5; cursor: not-allowed; }
   .unfinished {
@@ -294,13 +316,13 @@
   <section class="card">
     <h2>1. 输入素材与参数</h2>
     <div class="drop-grid">
-      <div id="firstZone" class="dropzone" onclick="document.getElementById('firstFile').click()">
+      <div id="firstZone" class="dropzone" tabindex="0" role="group" aria-label="选择首帧图片" onclick="document.getElementById('firstFile').click()">
         <input id="firstFile" type="file" accept="image/png,image/jpeg,image/webp">
         <button type="button" class="clear-btn" onclick="clearImg(event,'first')">清除</button>
         <img id="firstPreview" alt="">
         <div class="placeholder"><strong>首帧图片（可选）</strong>拖拽或点击选择<br>不选则纯文生视频</div>
       </div>
-      <div id="lastZone" class="dropzone disabled" onclick="if(!this.classList.contains('disabled')) document.getElementById('lastFile').click()">
+      <div id="lastZone" class="dropzone disabled" tabindex="-1" role="group" aria-label="选择尾帧图片" aria-disabled="true" onclick="if(!this.classList.contains('disabled')) document.getElementById('lastFile').click()">
         <input id="lastFile" type="file" accept="image/png,image/jpeg,image/webp">
         <button type="button" class="clear-btn" onclick="clearImg(event,'last')">清除</button>
         <img id="lastPreview" alt="">
@@ -431,11 +453,11 @@
     <div class="card">
       <h2>2. 视频预览</h2>
       <div class="video-box">
-        <video id="player" controls loop playsinline></video>
-        <div id="videoEmpty" class="video-empty">生成完成后将在此自动播放预览<br>也可以点击下方历史记录查看以往成片</div>
+        <video id="player" controls loop playsinline preload="none" aria-label="视频预览" poster="/api/example.jpg" src="/api/example"></video>
+        <div id="videoEmpty" class="video-empty" style="display:none">生成完成后将在此自动播放预览<br>也可以点击下方历史记录查看以往成片</div>
       </div>
       <div class="video-bar">
-        <span id="videoMeta">尚未选择视频</span>
+        <span id="videoMeta">AI 生成样片 · 绿叶落水 · 1344×768 · 5.17 秒</span>
         <div style="display:flex;gap:8px;">
           <a id="downloadLink" style="display:none;" download>下载 MP4</a>
           <button type="button" onclick="openRunsFolder()">打开 runs 文件夹</button>
@@ -458,6 +480,7 @@
     <div class="card">
       <h2>4. 历史成片（runs/） <button type="button" class="chip" style="float:right;margin-top:-4px;" onclick="loadHistory()">刷新</button></h2>
       <div id="interruptedGrid" aria-live="polite"></div>
+      <div id="compareHint" hidden><span id="compareText" role="status"></span><button class="chip" type="button" id="compareCancel">取消对比</button></div>
       <div id="historyGrid" class="history-grid"></div>
     </div>
   </section>
@@ -476,6 +499,27 @@
     <div class="export-buttons">
       <button type="button" class="chip" id="closeExport">取消</button>
       <button type="submit" class="btn-primary" id="exportSubmit">导出副本</button>
+    </div>
+  </form>
+</dialog>
+<dialog class="export" id="variantDialog" aria-labelledby="variantTitle">
+  <form id="variantForm">
+    <h2 id="variantTitle">再生成一版</h2>
+    <p class="hint" id="variantSource"></p>
+    <p>沿用原来的提示词、图片、画幅和帧数。新版本会单独保存。</p>
+    <label class="field" for="variantProfile">采样模式</label>
+    <select id="variantProfile"></select>
+    <label class="field" for="variantSeed">种子</label>
+    <input id="variantSeed" type="text" inputmode="numeric" required pattern="[0-9]{1,20}" maxlength="20">
+    <div class="presets">
+      <button type="button" class="chip" id="sameSeed">沿用原种子</button>
+      <button type="button" class="chip" id="newSeed">换个种子</button>
+    </div>
+    <p class="hint" id="variantHint" aria-live="polite"></p>
+    <p id="variantError" role="alert"></p>
+    <div class="export-buttons">
+      <button type="button" class="chip" id="closeVariant">取消</button>
+      <button type="submit" class="btn-primary" id="variantSubmit">开始生成</button>
     </div>
   </form>
 </dialog>
@@ -556,6 +600,63 @@ function openExport(it) {
   byId("exportDialog").dataset.run = it.name;
   byId("exportDialog").showModal();
 }
+function updateVariant() {
+  const original = byId("variantDialog").dataset;
+  const seed = byId("variantSeed").value;
+  const profile = byId("variantProfile").value;
+  const valid = /^[0-9]{1,20}$/.test(seed) && BigInt(seed) < (1n << 64n);
+  const same = valid && BigInt(seed) === BigInt(original.seed);
+  byId("variantSubmit").disabled = !valid || (same && profile === original.profile);
+  let note = "复用输入特征，重新采样会占用本机显卡。";
+  if (!valid) note = "种子应为 0 到 18446744073709551615 的整数。";
+  else if (same && profile === original.profile) note = "请选择其他模式，或更换种子。";
+  else if (profile === "base") note = "原版需要计算 20 步，耗时较长。";
+  else if (same && byId("useCache").checked && ["standard","fast"].includes(profile) &&
+           ["standard","fast"].includes(original.profile))
+    note = "同种子切换标准与快速模式时，会尝试复用第一步。其余步骤仍需显卡计算。";
+  byId("variantHint").textContent = note;
+}
+function openVariant(it) {
+  const dialog = byId("variantDialog");
+  dialog.dataset.run = it.name;
+  dialog.dataset.seed = it.seed_text;
+  dialog.dataset.profile = it.profile;
+  byId("variantSource").textContent = [it.name,it.mode,it.recipe,it.size[0]+" × "+it.size[1],it.size[2]+" 帧"].join(" · ");
+  byId("variantProfile").replaceChildren(...[...byId("profile").options].map(opt=>opt.cloneNode(true)));
+  byId("variantProfile").value = it.profile === "standard" ? "fast" : "standard";
+  byId("variantSeed").value = it.seed_text;
+  byId("variantError").textContent = "";
+  updateVariant();
+  dialog.showModal();
+}
+byId("variantProfile").addEventListener("change", updateVariant);
+byId("variantSeed").addEventListener("input", updateVariant);
+byId("closeVariant").addEventListener("click", () => byId("variantDialog").close());
+byId("sameSeed").addEventListener("click", () => {
+  byId("variantSeed").value = byId("variantDialog").dataset.seed;
+  updateVariant();
+});
+byId("newSeed").addEventListener("click", () => {
+  byId("variantSeed").value = crypto.getRandomValues(new Uint32Array(1))[0].toString();
+  updateVariant();
+});
+byId("variantForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const dialog = byId("variantDialog");
+  if (byId("variantSubmit").disabled) return;
+  byId("variantSubmit").disabled = true;
+  try {
+    const ok = await submitJob({
+      variant_of: dialog.dataset.run, profile: byId("variantProfile").value, seed: byId("variantSeed").value
+    }, false);
+    if (ok) {
+      dialog.close();
+      byId("stageCards").scrollIntoView({block:"center",behavior:"smooth"});
+    }
+  } finally {
+    updateVariant();
+  }
+});
 byId("exportForm").addEventListener("submit", async event => {
   event.preventDefault();
   const dialog = byId("exportDialog");
@@ -586,6 +687,8 @@ function randomSeed() {
 
 function updateLastZoneState() {
   const lz = document.getElementById("lastZone");
+  lz.tabIndex = state.firstData ? 0 : -1;
+  lz.setAttribute("aria-disabled", String(!state.firstData));
   if (state.firstData) {
     lz.classList.remove("disabled");
   } else {
@@ -639,6 +742,12 @@ function clearImg(ev, which) {
 ["first", "last"].forEach(which => {
   const input = document.getElementById(which + "File");
   const zone = document.getElementById(which + "Zone");
+  zone.addEventListener("keydown", e => {
+    if (e.target === zone && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      if (!zone.classList.contains("disabled")) input.click();
+    }
+  });
   input.addEventListener("change", () => loadImageFile(input.files[0], which));
   zone.addEventListener("dragover", e => {
     e.preventDefault();
@@ -665,10 +774,18 @@ document.querySelectorAll("#presets .chip").forEach(btn => {
   });
 });
 
+byId("player").addEventListener("error", () => {
+  byId("player").style.display = "none";
+  byId("videoEmpty").style.display = "block";
+  if (!byId("player").hasAttribute("poster")) {
+    byId("videoEmpty").textContent = "当前浏览器未能播放本机视频，可下载 MP4 后查看。";
+  }
+});
 function playVideo(url, label) {
   const player = document.getElementById("player");
   const empty = document.getElementById("videoEmpty");
   const dl = document.getElementById("downloadLink");
+  player.removeAttribute("poster");
   player.src = url + "?t=" + Date.now();
   player.style.display = "block";
   empty.style.display = "none";
@@ -720,7 +837,8 @@ async function submitJob(payload, reexport) {
     await pollStatus();
     return true;
   } catch (e) {
-    if (reexport) byId("exportError").textContent = e.message;
+    if (payload.variant_of) byId("variantError").textContent = e.message;
+    else if (reexport) byId("exportError").textContent = e.message;
     else showError(e.message);
     document.getElementById("startBtn").disabled = false;
   }
@@ -891,6 +1009,21 @@ async function loadInterrupted() {
     grid.appendChild(row);
   }
 }
+let referenceName = "";
+function selectReference(name) {
+  referenceName = name;
+  byId("compareHint").hidden = !name;
+  byId("compareText").textContent = name ? "已选 A · " + name + "。在另一条成片上点「与 A 对比」。" : "";
+  for (const button of byId("historyGrid").querySelectorAll(".compare-btn")) {
+    const chosen = name === button.dataset.run;
+    button.closest(".hist-item").classList.toggle("reference", chosen);
+    button.classList.toggle("link", !!name && !chosen);
+    button.textContent = !name ? "设为对照" : chosen ? "A · 取消" : "与 A 对比";
+    button.setAttribute("aria-label", button.textContent + " " + button.dataset.run);
+    button.title = name && !chosen ? "在新标签页中同步播放两段视频" : button.textContent;
+  }
+}
+byId("compareCancel").onclick = () => selectReference("");
 async function loadHistory() {
   loadInterrupted().catch(() => {});
   try {
@@ -898,6 +1031,7 @@ async function loadHistory() {
     const items = await res.json();
     const grid = document.getElementById("historyGrid");
     if (!items.length) {
+      selectReference("");
       grid.innerHTML = '<div style="color:var(--muted);font-size:13px;">暂无已生成的视频</div>';
       return;
     }
@@ -909,21 +1043,35 @@ async function loadHistory() {
       const sz = size && size.length === 3 ? size[0]+"×"+size[1]+" · "+size[2]+" 帧" : "";
       const sec = it.seconds == null ? "" : fmtSec(it.seconds);
       div.innerHTML = `
+        <button type="button" class="h-preview">
+          <img loading="lazy" decoding="async" alt="">
+          <span class="play" aria-hidden="true">▶</span>
+        </button>
         <div class="h-top"><span class="h-name"></span><span class="h-mode" style="color:var(--accent)"></span></div>
         <div class="h-meta"></div>
         <div class="h-prompt"></div>
-        <button type="button" class="chip" style="margin-top:8px">复用参数</button>
+        <div class="h-actions"><button type="button" class="chip reuse-btn">复用参数</button></div>
       `;
+      const preview = div.querySelector(".h-preview");
+      preview.setAttribute("aria-label", "播放 " + it.name);
+      const thumb = preview.querySelector("img");
+      thumb.onerror = () => { thumb.style.display = "none"; };
+      thumb.src = it.thumbnail;
+      const actions = div.querySelector(".h-actions");
       const reused = it.stages?.sample?.steps_reused;
       const note = it.stages?.decode?.cached ? "复用成片" : it.stages?.decode?.reused_frames ? "复用原始帧" :
-        it.export_only ? "重新导出" : reused ? "已恢复 "+reused+" 步" : it.stages?.sample?.cached ? "复用采样" : "";
+        it.export_only ? "重新导出" : reused ? "已恢复 "+reused+" 步" : it.stages?.sample?.cached ? "复用采样" :
+        it.stages?.sample?.shared_first ? "复用首步" : "";
       const tag = [sz, it.upscale ? "放大" : "", it.recipe, "CRF "+it.crf, note, reused ? "阶段合计 "+sec : sec].filter(Boolean).join(" · ");
       div.querySelector(".h-name").textContent = it.name;
       div.querySelector(".h-mode").textContent = it.mode;
       div.querySelector(".h-meta").textContent = tag;
       div.querySelector(".h-prompt").textContent = it.prompt || "";
-      div.addEventListener("click", () => playVideo(it.url, it.name+" · "+tag));
-      div.querySelector("button").addEventListener("click", e => {
+      div.addEventListener("click", () => {
+        playVideo(it.url, it.name+" · "+tag);
+        byId("player").scrollIntoView({block:"center", behavior:"smooth"});
+      });
+      div.querySelector(".reuse-btn").addEventListener("click", e => {
         e.stopPropagation();
         const el = id => document.getElementById(id);
         el("prompt").value = it.prompt || "";
@@ -943,6 +1091,15 @@ async function loadHistory() {
         else showError("");
         el("prompt").focus();
       });
+      if (it.can_variant && it.size?.length === 3 && /^[0-9]{1,20}$/.test(it.seed_text)) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "chip export-btn";
+        button.disabled = !!state.running;
+        button.textContent = "再生成一版";
+        button.addEventListener("click", e => { e.stopPropagation(); openVariant(it); });
+        actions.appendChild(button);
+      }
       if (it.can_export && it.size && it.size.length === 3) {
         const button = document.createElement("button");
         button.type = "button";
@@ -950,10 +1107,28 @@ async function loadHistory() {
         button.disabled = !!state.running;
         button.textContent = "重新导出";
         button.addEventListener("click", e => { e.stopPropagation(); openExport(it); });
-        div.appendChild(button);
+        actions.appendChild(button);
+      }
+      if (items.length > 1) {
+        const compare = document.createElement("button");
+        compare.type = "button";
+        compare.className = "chip compare-btn";
+        compare.dataset.run = it.name;
+        compare.addEventListener("click", e => {
+          e.stopPropagation();
+          if (!referenceName || it.name === referenceName) {
+            selectReference(referenceName ? "" : it.name);
+            return;
+          }
+          byId("player").pause();
+          const query = new URLSearchParams({a:referenceName, b:it.name});
+          window.open("/compare?" + query, "_blank", "noopener,noreferrer");
+        });
+        actions.appendChild(compare);
       }
       grid.appendChild(div);
     });
+    selectReference(items.length > 1 && items.some(it => it.name === referenceName) ? referenceName : "");
   } catch (_) {}
 }
 

@@ -244,7 +244,8 @@ def sample():
         model = nodes.LoraLoaderModelOnly().load_lora_model_only(model, paths["loras"].name, recipe.lora)[0]
     state = StepState(out, os.environ.get("H3_STEP_KEY"), recipe.steps,
                       resume=os.environ.get("H3_RESUME") == "1",
-                      pause_after=int(os.environ.get("H3_PAUSE_AFTER", "0")))
+                      pause_after=int(os.environ.get("H3_PAUSE_AFTER", "0")),
+                      first=json.loads(os.environ.get("H3_FIRST", "{}")))
     model = prepare_model(model, recipe, width, height, count, state)
     pool = None
     try:
